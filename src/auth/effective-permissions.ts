@@ -3,7 +3,7 @@ import {
   type PermissionKey,
 } from '@pulsefeedback/shared';
 
-interface RoleForPermissions {
+export interface RoleForPermissions {
   kind?: 'custom' | 'owner';
   permissions?: string[];
   grants?: string[];

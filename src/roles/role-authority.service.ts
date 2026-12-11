@@ -1,19 +1,14 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
 import {
   ROLE_PROFILE_DEFS,
   GRANT_KEYS,
   normalizeGrants,
   type PermissionKey,
 } from '@pulsefeedback/shared';
-import {
-  RoleProfile,
-  RoleProfileDocument,
-} from '../schemas/role-profile.schema';
 import { effectivePermissions } from '../auth/effective-permissions';
-import { Role, RoleDocument } from '../schemas/role.schema';
-import { User, UserDocument } from '../schemas/user.schema';
+import { roleForPermissions } from '../prisma/role-permissions.util';
+import { isDbId } from '../prisma/id.util';
+import { PrismaService } from '../prisma/prisma.service';
 
 /** The authenticated caller as identified by the JWT. Only `userId`/`orgId` are trusted here. */
 export interface Caller {
@@ -26,8 +21,8 @@ export interface Caller {
 /** The caller's authority, re-read from the database (the JWT can be up to 8h stale). */
 export interface Actor {
   userId: string;
-  orgId: Types.ObjectId;
-  roleId: Types.ObjectId;
+  orgId: string;
+  roleId: string;
   /** Legacy permissions — the only thing the API enforces today. */
   legacyPermissions: ReadonlySet<string>;
   /** Granular grants the caller may delegate. Empty when their role has none configured. */
@@ -35,7 +30,7 @@ export interface Actor {
 }
 
 export interface RoleLike {
-  _id: Types.ObjectId;
+  id: string;
   name: string;
   permissions?: string[];
   kind?: 'custom' | 'owner';
@@ -109,18 +104,13 @@ export function withinAuthority(actor: Actor, role: RoleLike): boolean {
 
 @Injectable()
 export class RoleAuthorityService {
-  constructor(
-    @InjectModel(User.name) private readonly users: Model<UserDocument>,
-    @InjectModel(Role.name) private readonly roles: Model<RoleDocument>,
-    @InjectModel(RoleProfile.name)
-    private readonly profiles: Model<RoleProfileDocument>,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
-  orgObjectId(orgId: string): Types.ObjectId {
-    if (!Types.ObjectId.isValid(orgId)) {
+  requireOrgId(orgId: string): string {
+    if (!isDbId(orgId)) {
       throw new ForbiddenException('Invalid organization');
     }
-    return new Types.ObjectId(orgId);
+    return orgId;
   }
 
   /**
@@ -128,25 +118,38 @@ export class RoleAuthorityService {
    * CURRENT role. Fails closed: a missing user, role or permission is a 403.
    */
   async loadActor(caller: Caller, needed: PermissionKey): Promise<Actor> {
-    const orgId = this.orgObjectId(caller.orgId);
-    if (!Types.ObjectId.isValid(caller.userId)) {
+    const orgId = this.requireOrgId(caller.orgId);
+    if (!isDbId(caller.userId)) {
       throw new ForbiddenException('Invalid user');
     }
-    const user = await this.users.findOne({ _id: caller.userId, orgId }).lean();
+    const user = await this.prisma.user.findFirst({
+      where: { id: caller.userId, orgId },
+    });
     if (!user) throw new ForbiddenException('Your account was not found');
-    const role = await this.roles.findOne({ _id: user.roleId, orgId }).lean();
+    const role = await this.prisma.role.findFirst({
+      where: { id: user.roleId, orgId },
+    });
     if (!role) throw new ForbiddenException('Your role was not found');
 
-    const legacyPermissions = new Set<string>(effectivePermissions(role));
+    const legacyPermissions = new Set<string>(
+      effectivePermissions(roleForPermissions(role)),
+    );
     if (!legacyPermissions.has(needed)) {
       throw new ForbiddenException('Missing required permission');
     }
+    const roleLike: RoleLike = {
+      id: role.id,
+      name: role.name,
+      permissions: role.permissions,
+      kind: role.kind === 'custom' || role.kind === 'owner' ? role.kind : undefined,
+      grants: role.grants,
+    };
     return {
-      userId: String(user._id),
+      userId: user.id,
       orgId,
-      roleId: role._id,
+      roleId: role.id,
       legacyPermissions,
-      grants: new Set(await this.grantsForRole(orgId, role)),
+      grants: new Set(await this.grantsForRole(orgId, roleLike)),
     };
   }
 
@@ -154,18 +157,15 @@ export class RoleAuthorityService {
    * Granular grants configured for a role: a custom role's own grants, or the saved profile
    * linked to a legacy role by EXACT name (Admin/Analyst). Nothing configured => none.
    */
-  async grantsForRole(
-    orgId: Types.ObjectId,
-    role: RoleLike,
-  ): Promise<string[]> {
+  async grantsForRole(orgId: string, role: RoleLike): Promise<string[]> {
     if (role.kind === 'custom') return normalizeGrants(role.grants ?? []);
     // The Owner holds every grant by definition (created only by the operator CLI, never by API).
     if (role.kind === 'owner') return [...GRANT_KEYS];
     const def = ROLE_PROFILE_DEFS.find((d) => d.legacyRoleName === role.name);
     if (!def) return [];
-    const saved = await this.profiles
-      .findOne({ orgId, profileKey: def.profileKey })
-      .lean();
+    const saved = await this.prisma.roleProfile.findFirst({
+      where: { orgId, profileKey: def.profileKey },
+    });
     return normalizeGrants(saved?.grants ?? []);
   }
 }

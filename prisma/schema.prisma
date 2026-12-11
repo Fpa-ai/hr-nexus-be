@@ -1,0 +1,513 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Organization {
+  id                   String   @id @default(cuid())
+  name                 String
+  slug                 String   @unique
+  address              String?
+  country              String?
+  description          String?
+  website              String?
+  domain               String?
+  phone                String?
+  timezone             String?
+  foundedYear          String?
+  logoUrl              String?
+  accentColor          String?
+  accentSoft           String?
+  tagline              String?
+  aiSystemPrompt       String?
+  blockedTopics        String[] @default([])
+  piiRedactionEnabled  Boolean  @default(true)
+  retentionDays        Int      @default(365)
+  archiveAfterDays     Int      @default(90)
+  softDeleteEnabled    Boolean  @default(true)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  users                    User[]
+  roles                    Role[]
+  roleProfiles             RoleProfile[]
+  contacts                 Contact[]
+  contactGroups            ContactGroup[]
+  sessions                 Session[]
+  campaigns                Campaign[]
+  responses                Response[]
+  conversations            Conversation[]
+  sessionReports           SessionReport[]
+  knowledgeSources         KnowledgeSource[]
+  knowledgeChunks          KnowledgeChunk[]
+  knowledgeCollections     KnowledgeCollection[]
+  knowledgeFeedback        KnowledgeFeedback[]
+  knowledgeWebApprovals    KnowledgeWebApproval[]
+  knowledgeAuditEvents     KnowledgeAuditEvent[]
+  rbacAuditEvents          RbacAuditEvent[]
+  reportTemplates          ReportTemplate[]
+  sessionTemplates         SessionTemplate[]
+
+  @@map("organizations")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  orgId        String
+  email        String   @unique
+  name         String
+  passwordHash String
+  roleId       String
+  locale       String   @default("en")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  role         Role         @relation(fields: [roleId], references: [id])
+
+  @@index([orgId])
+  @@map("users")
+}
+
+model Role {
+  id          String   @id @default(cuid())
+  orgId       String
+  name        String
+  permissions String[] @default([])
+  kind        String?
+  description String?
+  grants      String[] @default([])
+  version     Int?
+  nameKey     String?
+  createdBy   String?
+  updatedBy   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  users        User[]
+
+  @@unique([orgId, name])
+  @@index([orgId, nameKey])
+  @@map("roles")
+}
+
+model RoleProfile {
+  id         String   @id @default(cuid())
+  orgId      String
+  profileKey String
+  grants     String[] @default([])
+  version    Int      @default(1)
+  updatedBy  String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, profileKey])
+  @@map("role_profiles")
+}
+
+model ContactGroup {
+  id          String   @id @default(cuid())
+  orgId       String
+  name        String
+  memberCount Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, name])
+  @@index([orgId])
+  @@map("contact_groups")
+}
+
+model Contact {
+  id                String   @id @default(cuid())
+  orgId             String
+  name              String
+  email             String
+  designation       String?
+  timezone          String?
+  city              String?
+  country           String?
+  gender            String?
+  dateOfBirth       String?
+  preferredLanguage String?
+  department        String?
+  groupIds          String[] @default([])
+  contactType       String   @default("employee")
+  userId            String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, email])
+  @@index([orgId, name, id])
+  @@map("contacts")
+}
+
+model Session {
+  id                     String    @id @default(cuid())
+  orgId                  String
+  title                  String
+  type                   String
+  status                 String    @default("draft")
+  startAt                DateTime?
+  endAt                  DateTime?
+  createdBy              String
+  createdByName          String    @default("")
+  campaignId             String?
+  progress               Json      @default("{\"invited\":0,\"completed\":0,\"percent\":0,\"health\":\"no_schedule\"}")
+  favorite               Boolean   @default(false)
+  topics                 Json      @default("[]")
+  goalPrompt             String?
+  wizardStep             String    @default("choose_type")
+  entryMode              String    @default("blank")
+  tone                   String?
+  reportTemplateId       String?
+  participantIds         String[]  @default([])
+  assignedUserIds        String[]  @default([])
+  participantTitle       String?
+  participantDescription String?
+  welcomeMessage         String?
+  anonymous              Boolean   @default(false)
+  invitation             Json      @default("{\"subject\":\"\",\"header\":\"\",\"body\":\"\"}")
+  engagementMetrics      String[]  @default([])
+  knowledgeCollectionIds String[]  @default([])
+  blockedTopics          String[]  @default([])
+  sessionTemplateId      String?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  campaign     Campaign?    @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  responses    Response[]
+  conversations Conversation[]
+  sessionReports SessionReport[]
+
+  @@index([orgId, type, status, endAt])
+  @@index([orgId, type, favorite, updatedAt(sort: Desc)])
+  @@index([orgId, title])
+  @@map("sessions")
+}
+
+model Campaign {
+  id                String    @id @default(cuid())
+  orgId             String
+  title             String
+  type              String
+  status            String    @default("draft")
+  startAt           DateTime?
+  endAt             DateTime?
+  createdBy         String
+  createdByName     String    @default("")
+  cadence           String?
+  recurrenceEndAt   DateTime?
+  objective         String?
+  background        String?
+  targetAudience    String?
+  intendedDecision  String?
+  recurringMode     String?
+  masterPrompt      String?
+  linkedSequence    Json      @default("[]")
+  sessionTemplateId String?
+  sessionsCompleted Int       @default(0)
+  sessionsTotal     Int       @default(0)
+  percent           Int       @default(0)
+  health            String    @default("no_schedule")
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  sessions     Session[]
+
+  @@index([orgId, type, status])
+  @@map("campaigns")
+}
+
+model SessionTemplate {
+  id                       String   @id @default(cuid())
+  orgId                    String?
+  name                     String
+  description              String   @default("")
+  sessionType              String
+  goalPrompt               String?
+  topics                   Json     @default("[]")
+  tone                     String?
+  category                 String   @default("Other")
+  tags                     String[] @default([])
+  audience                 String   @default("")
+  estimatedDurationMinutes Int      @default(15)
+  visibility               String   @default("organization")
+  createdBy                String?
+  version                  Int      @default(1)
+  status                   String   @default("published")
+  rolloutSuggestion        String   @default("")
+  pack                     String?
+  sourceTemplateId         String?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  organization Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, sessionType, name])
+  @@map("session_templates")
+}
+
+model ReportTemplate {
+  id           String   @id @default(cuid())
+  orgId        String?
+  name         String
+  description  String   @default("")
+  kind         String   @default("summary")
+  sessionTypes String[] @default(["one_on_one", "survey"])
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  organization Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@map("report_templates")
+}
+
+model Response {
+  id          String   @id @default(cuid())
+  orgId       String
+  sessionId   String
+  userId      String
+  answers     Json     @default("[]")
+  submittedAt DateTime @default(now())
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  session      Session      @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, userId])
+  @@index([orgId, userId, submittedAt(sort: Desc)])
+  @@map("responses")
+}
+
+model Conversation {
+  id                String   @id @default(cuid())
+  orgId             String
+  sessionId         String
+  userId            String
+  status            String   @default("available")
+  currentTopicIndex Int      @default(0)
+  messages          Json     @default("[]")
+  topicSummaries    Json     @default("[]")
+  responseId        String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  session      Session      @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, userId])
+  @@index([orgId, userId, updatedAt(sort: Desc)])
+  @@map("conversations")
+}
+
+model SessionReport {
+  id                 String   @id @default(cuid())
+  orgId              String
+  sessionId          String
+  sessionTitle       String
+  templateId         String?
+  templateName       String
+  templateKind       String   @default("summary")
+  source             String
+  version            Int      @default(1)
+  generatedAt        DateTime
+  generatedBy        String
+  participation      Json
+  executiveSummary   String   @default("")
+  themes             Json     @default("[]")
+  topicFindings      Json     @default("[]")
+  recommendedActions String[] @default([])
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  session      Session      @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, sessionId])
+  @@map("session_reports")
+}
+
+model KnowledgeSource {
+  id                  String    @id @default(cuid())
+  orgId               String
+  title               String
+  description         String?
+  status              String    @default("processing")
+  uploadedBy          String
+  originalFilename    String
+  mimeType            String
+  sizeBytes           Int
+  contentHash         String
+  fileData            Bytes?
+  surfaces            String[]  @default([])
+  processingError     String?
+  version             Int       @default(1)
+  publishedBy         String?
+  publishedAt         DateTime?
+  archivedBy          String?
+  archivedAt          DateTime?
+  ownerUserId         String?
+  category            String?
+  accessRoleIds       String[]  @default([])
+  effectiveAt         DateTime?
+  expiresAt           DateTime?
+  reviewDueAt         DateTime?
+  supersedesSourceId  String?
+  supersededBySourceId String?
+  supersededBy        String?
+  supersededAt        DateTime?
+  deletedBy           String?
+  deletedAt           DateTime?
+  malwareScanStatus   String    @default("not_scanned")
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  chunks       KnowledgeChunk[]
+
+  @@unique([orgId, contentHash])
+  @@index([orgId, status, updatedAt(sort: Desc)])
+  @@index([orgId, category])
+  @@map("knowledge_sources")
+}
+
+model KnowledgeChunk {
+  id             String    @id @default(cuid())
+  orgId          String
+  sourceId       String
+  sourceVersion  Int
+  chunkIndex     Int
+  text           String
+  charCount      Int
+  section        String?
+  page           Int?
+  embedding      Json?
+  embeddingModel String?
+  embeddedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization    @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  source       KnowledgeSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, sourceId, sourceVersion, chunkIndex])
+  @@index([orgId, sourceId])
+  @@map("knowledge_chunks")
+}
+
+model KnowledgeCollection {
+  id          String    @id @default(cuid())
+  orgId       String
+  key         String
+  name        String
+  description String?
+  status      String    @default("active")
+  createdBy   String
+  archivedBy  String?
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, key])
+  @@index([orgId, status])
+  @@map("knowledge_collections")
+}
+
+model KnowledgeFeedback {
+  id                    String    @id @default(cuid())
+  orgId                 String
+  actorUserId           String
+  rating                String?
+  issueType             String?
+  explanation           String?
+  surface               String?
+  answerRef             String?
+  citationSourceId      String?
+  citationSourceVersion Int?
+  citationChunkId       String?
+  status                String    @default("open")
+  ownerUserId           String?
+  routed                Boolean   @default(false)
+  resolvedBy            String?
+  resolvedAt            DateTime?
+  resolutionNote        String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, status, createdAt(sort: Desc)])
+  @@index([orgId, ownerUserId, status])
+  @@map("knowledge_feedback")
+}
+
+model KnowledgeWebApproval {
+  id        String    @id @default(cuid())
+  orgId     String
+  type      String
+  value     String
+  status    String    @default("active")
+  createdBy String
+  revokedBy String?
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, type, value])
+  @@index([orgId, status])
+  @@map("knowledge_web_approvals")
+}
+
+model KnowledgeAuditEvent {
+  id          String   @id @default(cuid())
+  orgId       String
+  sourceId    String?
+  actorUserId String
+  action      String
+  outcome     String
+  metadata    Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, sourceId, createdAt(sort: Desc)])
+  @@map("knowledge_audit_events")
+}
+
+model RbacAuditEvent {
+  id           String   @id @default(cuid())
+  orgId        String
+  action       String
+  actorKind    String
+  actorId      String?
+  actorLabel   String?
+  targetUserId String?
+  targetRoleId String?
+  detail       Json?
+  at           DateTime @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, at(sort: Desc)])
+  @@map("rbac_audit_events")
+}

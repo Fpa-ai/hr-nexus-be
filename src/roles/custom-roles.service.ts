@@ -5,8 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import {
   CUSTOM_ROLE_DESCRIPTION_MAX,
   CUSTOM_ROLE_NAME_MAX,
@@ -20,8 +19,8 @@ import {
   type CustomRoleItem,
   type CustomRolesResponse,
 } from '@pulsefeedback/shared';
-import { Role, RoleDocument } from '../schemas/role.schema';
-import { User, UserDocument } from '../schemas/user.schema';
+import { isDbId } from '../prisma/id.util';
+import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import {
   RoleAuthorityService,
@@ -32,10 +31,6 @@ import {
   type Caller,
 } from './role-authority.service';
 
-const MONGO_DUPLICATE_KEY = 11000;
-// Case-insensitive comparison for name uniqueness.
-const CI = { locale: 'en', strength: 2 } as const;
-// Names that would read as protected/system roles even if no such role exists in this org yet.
 const RESERVED_NAMES = new Set(
   [...ROLE_PROFILE_DEFS.map((p) => p.name), 'Administrator', 'Super Admin'].map(
     (n) => n.toLowerCase(),
@@ -43,16 +38,16 @@ const RESERVED_NAMES = new Set(
 );
 
 interface CustomRoleDoc {
-  _id: Types.ObjectId;
-  orgId: Types.ObjectId;
+  id: string;
+  orgId: string;
   name: string;
-  description?: string;
-  grants?: string[];
-  version?: number;
-  kind?: 'custom' | 'owner';
-  permissions?: string[];
-  createdAt?: Date;
-  updatedAt?: Date;
+  description?: string | null;
+  grants: string[];
+  version: number;
+  kind: string | null;
+  permissions: string[];
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 interface CleanInput {
@@ -61,41 +56,38 @@ interface CleanInput {
   grants: string[];
 }
 
-/**
- * Custom role lifecycle. A custom role is a `roles` document with kind='custom', EMPTY legacy
- * `permissions` (so it adds no enforced API access) and a separate `grants` list (configuration
- * only until Stage 6). Every mutation re-reads the caller from the database and re-validates.
- */
+function isUniqueViolation(err: unknown): boolean {
+  return (
+    err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002'
+  );
+}
+
 @Injectable()
 export class CustomRolesService {
   constructor(
-    @InjectModel(Role.name) private readonly roles: Model<RoleDocument>,
-    @InjectModel(User.name) private readonly users: Model<UserDocument>,
+    private readonly prisma: PrismaService,
     private readonly authority: RoleAuthorityService,
     private readonly audit: AuditService,
   ) {}
 
-  // ---- reads ------------------------------------------------------------------------------
-
   async list(caller: Caller): Promise<CustomRolesResponse> {
     const actor = await this.authority.loadActor(caller, 'roles:read');
-    const docs = (await this.roles
-      .find({ orgId: actor.orgId, kind: 'custom' })
-      .sort({ name: 1 })
-      .collation(CI)
-      .lean()) as unknown as CustomRoleDoc[];
+    const docs = await this.prisma.role.findMany({
+      where: { orgId: actor.orgId, kind: 'custom' },
+      orderBy: { name: 'asc' },
+    });
     const counts = await this.userCounts(
       actor.orgId,
-      docs.map((d) => d._id),
+      docs.map((d) => d.id),
     );
     const canWrite = actor.legacyPermissions.has('roles:write');
     const mayCreate = canWrite && actor.grants.has('roles.create');
     return {
       registryVersion: REGISTRY_VERSION,
       items: docs.map((d) =>
-        this.toItem(d, counts.get(String(d._id)) ?? 0, actor),
+        this.toItem(this.asDoc(d), counts.get(d.id) ?? 0, actor),
       ),
-      delegableGrants: normalizeGrants(actor.grants),
+      delegableGrants: normalizeGrants([...actor.grants]),
       canCreate: mayCreate,
       createBlockedReason: !canWrite
         ? 'You do not have permission to create roles.'
@@ -107,8 +99,6 @@ export class CustomRolesService {
     };
   }
 
-  // ---- create -----------------------------------------------------------------------------
-
   async create(caller: Caller, input: unknown): Promise<CustomRoleItem> {
     const actor = await this.authority.loadActor(caller, 'roles:write');
     if (!actor.grants.has('roles.create')) {
@@ -118,39 +108,38 @@ export class CustomRolesService {
     this.assertCanDelegate(actor, clean.grants);
     await this.assertNameFree(actor.orgId, clean.name);
 
-    let createdId: Types.ObjectId;
+    let createdId: string;
     try {
-      const doc = await this.roles.create({
-        orgId: actor.orgId,
-        name: clean.name,
-        nameKey: clean.name.toLowerCase(),
-        description: clean.description,
-        // Custom roles never carry legacy permissions: nothing here widens enforced access.
-        permissions: [],
-        kind: 'custom',
-        grants: clean.grants,
-        version: 1,
-        createdBy: new Types.ObjectId(actor.userId),
-        updatedBy: new Types.ObjectId(actor.userId),
+      const doc = await this.prisma.role.create({
+        data: {
+          orgId: actor.orgId,
+          name: clean.name,
+          nameKey: clean.name.toLowerCase(),
+          description: clean.description,
+          permissions: [],
+          kind: 'custom',
+          grants: clean.grants,
+          version: 1,
+          createdBy: actor.userId,
+          updatedBy: actor.userId,
+        },
       });
-      createdId = doc._id;
+      createdId = doc.id;
       await this.audit.record({
         orgId: actor.orgId,
         action: 'role.create',
         actorId: actor.userId,
-        targetRoleId: doc._id,
+        targetRoleId: doc.id,
         detail: { name: clean.name, grants: clean.grants },
       });
     } catch (err) {
-      if ((err as { code?: number }).code === MONGO_DUPLICATE_KEY) {
+      if (isUniqueViolation(err)) {
         throw new ConflictException('A role with this name already exists.');
       }
       throw err;
     }
     return this.reload(actor, createdId);
   }
-
-  // ---- update -----------------------------------------------------------------------------
 
   async update(
     caller: Caller,
@@ -172,55 +161,49 @@ export class CustomRolesService {
     const reason = this.blockedReason(actor, existing, 'roles.update');
     if (reason) throw new ForbiddenException(reason);
 
-    // The grants being added OR removed must all be ones the caller may delegate; everything
-    // else must stay exactly as it was. (Without this a caller could strip grants they lack.)
     this.assertCanDelegate(
       actor,
       symmetricDifference(existing.grants ?? [], clean.grants),
     );
     if (clean.name.toLowerCase() !== existing.name.toLowerCase()) {
-      await this.assertNameFree(actor.orgId, clean.name, existing._id);
+      await this.assertNameFree(actor.orgId, clean.name, existing.id);
     }
 
-    let updated: unknown;
     try {
-      updated = await this.roles
-        .findOneAndUpdate(
-          {
-            _id: existing._id,
-            orgId: actor.orgId,
-            kind: 'custom',
-            version: expectedVersion,
-          },
-          {
-            $set: {
-              name: clean.name,
-              nameKey: clean.name.toLowerCase(),
-              description: clean.description,
-              grants: clean.grants,
-              updatedBy: new Types.ObjectId(actor.userId),
-            },
-            $inc: { version: 1 },
-          },
-          { new: true },
-        )
-        .lean();
+      const result = await this.prisma.role.updateMany({
+        where: {
+          id: existing.id,
+          orgId: actor.orgId,
+          kind: 'custom',
+          version: expectedVersion,
+        },
+        data: {
+          name: clean.name,
+          nameKey: clean.name.toLowerCase(),
+          description: clean.description,
+          grants: clean.grants,
+          updatedBy: actor.userId,
+          version: { increment: 1 },
+        },
+      });
+      if (result.count === 0) {
+        throw new ConflictException(
+          'This role changed since you loaded it. Reload and try again.',
+        );
+      }
     } catch (err) {
-      if ((err as { code?: number }).code === MONGO_DUPLICATE_KEY) {
+      if (err instanceof ConflictException) throw err;
+      if (isUniqueViolation(err)) {
         throw new ConflictException('A role with this name already exists.');
       }
       throw err;
     }
-    if (!updated) {
-      throw new ConflictException(
-        'This role changed since you loaded it. Reload and try again.',
-      );
-    }
+
     await this.audit.record({
       orgId: actor.orgId,
       action: 'role.update',
       actorId: actor.userId,
-      targetRoleId: existing._id,
+      targetRoleId: existing.id,
       detail: {
         fromName: existing.name,
         toName: clean.name,
@@ -228,10 +211,8 @@ export class CustomRolesService {
         toGrants: clean.grants,
       },
     });
-    return this.reload(actor, existing._id);
+    return this.reload(actor, existing.id);
   }
-
-  // ---- delete -----------------------------------------------------------------------------
 
   async remove(caller: Caller, roleId: string): Promise<{ deleted: true }> {
     const actor = await this.authority.loadActor(caller, 'roles:write');
@@ -240,38 +221,36 @@ export class CustomRolesService {
     const authorityReason = this.blockedReason(actor, existing, 'roles.delete');
     if (authorityReason) throw new ForbiddenException(authorityReason);
 
-    const assigned = await this.countAssigned(actor.orgId, existing._id);
+    const assigned = await this.countAssigned(actor.orgId, existing.id);
     if (assigned > 0) {
       throw new ConflictException(this.assignedMessage(assigned));
     }
 
-    const deleted = (await this.roles
-      .findOneAndDelete({
-        _id: existing._id,
-        orgId: actor.orgId,
-        kind: 'custom',
-      })
-      .lean()) as unknown as CustomRoleDoc | null;
+    const deleted = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.role.deleteMany({
+        where: { id: existing.id, orgId: actor.orgId, kind: 'custom' },
+      });
+      if (row.count === 0) return null;
+      const late = await tx.user.count({
+        where: { orgId: actor.orgId, roleId: existing.id },
+      });
+      if (late > 0) {
+        throw new ConflictException(this.assignedMessage(late));
+      }
+      return existing;
+    });
+
     if (!deleted) throw new NotFoundException('Role not found');
 
-    // An assignment may have landed between the count and the delete. Without transactions
-    // (single-node Mongo) the safe answer is to put the role back unchanged and report it.
-    const late = await this.countAssigned(actor.orgId, deleted._id);
-    if (late > 0) {
-      await this.roles.collection.insertOne(deleted);
-      throw new ConflictException(this.assignedMessage(late));
-    }
     await this.audit.record({
       orgId: actor.orgId,
       action: 'role.delete',
       actorId: actor.userId,
-      targetRoleId: deleted._id,
+      targetRoleId: deleted.id,
       detail: { name: deleted.name, grants: deleted.grants ?? [] },
     });
     return { deleted: true };
   }
-
-  // ---- internals --------------------------------------------------------------------------
 
   private assignedMessage(n: number): string {
     return `This role is still assigned to ${n} ${
@@ -279,54 +258,74 @@ export class CustomRolesService {
     }. Reassign them before deleting it.`;
   }
 
-  private countAssigned(orgId: Types.ObjectId, roleId: Types.ObjectId) {
-    return this.users.countDocuments({ orgId, roleId });
+  private countAssigned(orgId: string, roleId: string) {
+    return this.prisma.user.count({ where: { orgId, roleId } });
   }
 
   private async userCounts(
-    orgId: Types.ObjectId,
-    roleIds: Types.ObjectId[],
+    orgId: string,
+    roleIds: string[],
   ): Promise<Map<string, number>> {
     if (roleIds.length === 0) return new Map();
-    const rows = await this.users.aggregate<{ _id: Types.ObjectId; n: number }>(
-      [
-        { $match: { orgId, roleId: { $in: roleIds } } },
-        { $group: { _id: '$roleId', n: { $sum: 1 } } },
-      ],
-    );
-    return new Map(rows.map((r) => [String(r._id), r.n]));
+    const rows = await this.prisma.user.groupBy({
+      by: ['roleId'],
+      where: { orgId, roleId: { in: roleIds } },
+      _count: { _all: true },
+    });
+    return new Map(rows.map((r) => [r.roleId, r._count._all]));
   }
 
-  /** Org-scoped lookup. Existing-but-not-custom roles are protected: 403, not 404. */
-  private async loadCustom(
-    actor: Actor,
-    roleId: string,
-  ): Promise<CustomRoleDoc> {
-    if (!Types.ObjectId.isValid(roleId)) {
+  private async loadCustom(actor: Actor, roleId: string): Promise<CustomRoleDoc> {
+    if (!isDbId(roleId)) {
       throw new BadRequestException('Invalid role id');
     }
-    const doc = (await this.roles
-      .findOne({ _id: roleId, orgId: actor.orgId })
-      .lean()) as unknown as CustomRoleDoc | null;
+    const doc = await this.prisma.role.findFirst({
+      where: { id: roleId, orgId: actor.orgId },
+    });
     if (!doc) throw new NotFoundException('Role not found');
     if (doc.kind !== 'custom') {
       throw new ForbiddenException(
         'System roles are protected and cannot be changed or deleted here.',
       );
     }
-    return doc;
+    return this.asDoc(doc);
   }
 
-  private async reload(actor: Actor, id: Types.ObjectId) {
-    const doc = (await this.roles
-      .findOne({ _id: id, orgId: actor.orgId, kind: 'custom' })
-      .lean()) as unknown as CustomRoleDoc | null;
+  private async reload(actor: Actor, id: string) {
+    const doc = await this.prisma.role.findFirst({
+      where: { id, orgId: actor.orgId, kind: 'custom' },
+    });
     if (!doc) throw new NotFoundException('Role not found');
-    const n = await this.countAssigned(actor.orgId, doc._id);
-    return this.toItem(doc, n, actor);
+    const n = await this.countAssigned(actor.orgId, doc.id);
+    return this.toItem(this.asDoc(doc), n, actor);
   }
 
-  /** Why the caller cannot modify/delete this role, or null. Shared by update, delete and list. */
+  private asDoc(row: {
+    id: string;
+    orgId: string;
+    name: string;
+    description: string | null;
+    grants: string[];
+    version: number | null;
+    kind: string | null;
+    permissions: string[];
+    createdAt: Date;
+    updatedAt: Date;
+  }): CustomRoleDoc {
+    return {
+      id: row.id,
+      orgId: row.orgId,
+      name: row.name,
+      description: row.description,
+      grants: row.grants,
+      version: row.version ?? 1,
+      kind: row.kind,
+      permissions: row.permissions,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
   private blockedReason(
     actor: Actor,
     d: CustomRoleDoc,
@@ -340,7 +339,7 @@ export class CustomRolesService {
         ? 'Your role is not allowed to edit roles.'
         : 'Your role is not allowed to delete roles.';
     }
-    if (String(d._id) === String(actor.roleId)) {
+    if (d.id === actor.roleId) {
       return 'You hold this role, so it cannot be changed from your own account.';
     }
     if (!isSubset(d.grants ?? [], actor.grants)) {
@@ -359,30 +358,28 @@ export class CustomRolesService {
   }
 
   private async assertNameFree(
-    orgId: Types.ObjectId,
+    orgId: string,
     name: string,
-    exceptId?: Types.ObjectId,
+    exceptId?: string,
   ) {
     if (RESERVED_NAMES.has(name.toLowerCase()) || isOwnerRole({ name })) {
       throw new BadRequestException(
         'This name is reserved for a system role. Choose a different name.',
       );
     }
-    const clash = await this.roles
-      .findOne({
+    const clash = await this.prisma.role.findFirst({
+      where: {
         orgId,
-        name,
-        ...(exceptId ? { _id: { $ne: exceptId } } : {}),
-      })
-      .collation(CI)
-      .select('_id')
-      .lean();
+        name: { equals: name, mode: 'insensitive' },
+        ...(exceptId ? { NOT: { id: exceptId } } : {}),
+      },
+      select: { id: true },
+    });
     if (clash) {
       throw new ConflictException('A role with this name already exists.');
     }
   }
 
-  /** Independent of the DTO: trims, bounds and checks every field. */
   private validate(input: unknown): CleanInput {
     const body = (input ?? {}) as Record<string, unknown>;
     const errors: string[] = [];
@@ -435,10 +432,9 @@ export class CustomRolesService {
       this.blockedReason(actor, d, 'roles.delete') ??
       (userCount > 0 ? this.assignedMessage(userCount) : null);
     return {
-      id: String(d._id),
+      id: d.id,
       name: d.name,
       description: d.description ?? '',
-      // Re-filter on read so a key retired from the registry never reaches the client.
       grants: normalizeGrants(d.grants ?? []),
       version: d.version ?? 1,
       userCount,

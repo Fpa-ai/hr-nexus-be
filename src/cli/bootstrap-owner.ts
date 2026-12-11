@@ -4,25 +4,13 @@
  *   npm run rbac:bootstrap-owner -- --org <slug> --email <email> --confirm
  *   node dist/cli/bootstrap-owner.js --org <slug> --email <email> --confirm   (built image)
  *
- * Connects with MONGODB_URI. Whoever can run this already has database access; it is not exposed
- * over HTTP. See docs/rbac-owner-bootstrap.md.
+ * Connects with DATABASE_URL. See docs/rbac-owner-bootstrap.md.
  */
 import { userInfo, hostname } from 'node:os';
-import mongoose from 'mongoose';
-import {
-  Organization,
-  OrganizationSchema,
-} from '../schemas/organization.schema';
-import {
-  RbacAuditEvent,
-  RbacAuditEventSchema,
-} from '../schemas/rbac-audit-event.schema';
-import { Role, RoleSchema } from '../schemas/role.schema';
-import { User, UserSchema } from '../schemas/user.schema';
+import { PrismaClient } from '@prisma/client';
 import {
   BootstrapError,
   bootstrapOwner,
-  type BootstrapDeps,
 } from '../roles/owner-bootstrap';
 
 function arg(name: string): string | undefined {
@@ -40,33 +28,15 @@ async function main() {
     );
     process.exit(2);
   }
-  const uri = process.env.MONGODB_URI;
-  if (!uri) {
-    console.error('MONGODB_URI is not set.');
+  if (!process.env.DATABASE_URL) {
+    console.error('DATABASE_URL is not set.');
     process.exit(2);
   }
 
-  await mongoose.connect(uri);
+  const prisma = new PrismaClient();
   try {
     const result = await bootstrapOwner(
-      {
-        orgs: mongoose.model(
-          Organization.name,
-          OrganizationSchema,
-        ) as unknown as BootstrapDeps['orgs'],
-        roles: mongoose.model(
-          Role.name,
-          RoleSchema,
-        ) as unknown as BootstrapDeps['roles'],
-        users: mongoose.model(
-          User.name,
-          UserSchema,
-        ) as unknown as BootstrapDeps['users'],
-        audit: mongoose.model(
-          RbacAuditEvent.name,
-          RbacAuditEventSchema,
-        ) as unknown as BootstrapDeps['audit'],
-      },
+      { prisma },
       { orgSlug, email, operator: `${userInfo().username}@${hostname()}` },
     );
     console.log(
@@ -79,7 +49,7 @@ async function main() {
     );
     process.exitCode = 1;
   } finally {
-    await mongoose.disconnect();
+    await prisma.$disconnect();
   }
 }
 

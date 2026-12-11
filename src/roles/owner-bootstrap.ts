@@ -1,15 +1,8 @@
-import type { Model, Types } from 'mongoose';
-import type { OrganizationDocument } from '../schemas/organization.schema';
-import type { RbacAuditEventDocument } from '../schemas/rbac-audit-event.schema';
-import type { RoleDocument } from '../schemas/role.schema';
-import type { UserDocument } from '../schemas/user.schema';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { OWNER_LEGACY_PERMISSIONS, OWNER_ROLE_NAME } from './owner-role';
 
 export interface BootstrapDeps {
-  orgs: Model<OrganizationDocument>;
-  roles: Model<RoleDocument>;
-  users: Model<UserDocument>;
-  audit: Model<RbacAuditEventDocument>;
+  prisma: PrismaClient;
 }
 
 export interface BootstrapInput {
@@ -21,15 +14,10 @@ export interface BootstrapInput {
 
 export class BootstrapError extends Error {}
 
-const MONGO_DUPLICATE_KEY = 11000;
-
 /**
  * Makes one existing user the Owner of an organization that has none.
  *
- * This is deliberately NOT reachable over HTTP: it needs direct database access, i.e. it is an
- * operator action, so no frontend-supplied role, user or organization is ever trusted. It refuses
- * to run when the organization already has an Owner, so it can never add a second privileged
- * owner, and it refuses to take over a pre-existing role that merely happens to be called Owner.
+ * Operator-only: direct database access, not exposed over HTTP.
  */
 export async function bootstrapOwner(
   deps: BootstrapDeps,
@@ -40,18 +28,18 @@ export async function bootstrapOwner(
   if (!slug || !email)
     throw new BootstrapError('Organization slug and email are required.');
 
-  const org = await deps.orgs.findOne({ slug }).lean();
+  const org = await deps.prisma.organization.findFirst({ where: { slug } });
   if (!org) throw new BootstrapError(`No organization with slug "${slug}".`);
-  const orgId = org._id;
+  const orgId = org.id;
 
-  const user = await deps.users.findOne({ email, orgId }).lean();
+  const user = await deps.prisma.user.findFirst({ where: { email, orgId } });
   if (!user) {
     throw new BootstrapError(`No user "${email}" in organization "${slug}".`);
   }
 
-  const lookalike = await deps.roles
-    .findOne({ orgId, name: OWNER_ROLE_NAME, kind: { $ne: 'owner' } })
-    .lean();
+  const lookalike = await deps.prisma.role.findFirst({
+    where: { orgId, name: OWNER_ROLE_NAME, NOT: { kind: 'owner' } },
+  });
   if (lookalike) {
     throw new BootstrapError(
       `A role named "${OWNER_ROLE_NAME}" already exists in "${slug}" but is not a system Owner role. ` +
@@ -59,15 +47,14 @@ export async function bootstrapOwner(
     );
   }
 
-  const existingOwner = await deps.roles
-    .findOne({ orgId, kind: 'owner' })
-    .lean();
-  let ownerRoleId: Types.ObjectId;
+  const existingOwner = await deps.prisma.role.findFirst({
+    where: { orgId, kind: 'owner' },
+  });
+  let ownerRoleId: string;
   if (existingOwner) {
-    ownerRoleId = existingOwner._id;
-    const holders = await deps.users.countDocuments({
-      orgId,
-      roleId: ownerRoleId,
+    ownerRoleId = existingOwner.id;
+    const holders = await deps.prisma.user.count({
+      where: { orgId, roleId: ownerRoleId },
     });
     if (holders > 0) {
       throw new BootstrapError(
@@ -76,15 +63,20 @@ export async function bootstrapOwner(
     }
   } else {
     try {
-      const created = await deps.roles.create({
-        orgId,
-        name: OWNER_ROLE_NAME,
-        kind: 'owner',
-        permissions: OWNER_LEGACY_PERMISSIONS,
+      const created = await deps.prisma.role.create({
+        data: {
+          orgId,
+          name: OWNER_ROLE_NAME,
+          kind: 'owner',
+          permissions: OWNER_LEGACY_PERMISSIONS,
+        },
       });
-      ownerRoleId = created._id;
+      ownerRoleId = created.id;
     } catch (err) {
-      if ((err as { code?: number }).code === MONGO_DUPLICATE_KEY) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
         throw new BootstrapError(
           'The Owner role was created concurrently. Re-run to check the state.',
         );
@@ -94,51 +86,47 @@ export async function bootstrapOwner(
   }
 
   const previousRoleId = user.roleId;
-  const moved = await deps.users.updateOne(
-    { _id: user._id, orgId, roleId: previousRoleId },
-    { $set: { roleId: ownerRoleId } },
-  );
-  if (moved.modifiedCount !== 1) {
+  const moved = await deps.prisma.user.updateMany({
+    where: { id: user.id, orgId, roleId: previousRoleId },
+    data: { roleId: ownerRoleId },
+  });
+  if (moved.count !== 1) {
     throw new BootstrapError(
       'The user changed while bootstrapping. Re-run to check the state.',
     );
   }
 
-  // Two operators racing: if more than one user now holds the Owner role, undo ours.
-  const holders = await deps.users.countDocuments({
-    orgId,
-    roleId: ownerRoleId,
+  const holders = await deps.prisma.user.count({
+    where: { orgId, roleId: ownerRoleId },
   });
   if (holders !== 1) {
-    await deps.users.updateOne(
-      { _id: user._id, orgId, roleId: ownerRoleId },
-      { $set: { roleId: previousRoleId } },
-    );
+    await deps.prisma.user.updateMany({
+      where: { id: user.id, orgId, roleId: ownerRoleId },
+      data: { roleId: previousRoleId },
+    });
     throw new BootstrapError(
       'Another bootstrap ran at the same time; this one was rolled back.',
     );
   }
 
-  const previous = await deps.roles
-    .findOne({ _id: previousRoleId, orgId })
-    .lean();
-  await deps.audit.create({
-    orgId,
-    action: 'owner.bootstrap',
-    actorKind: 'operator',
-    actorLabel: input.operator,
-    targetUserId: user._id,
-    targetRoleId: ownerRoleId,
-    detail: {
-      email,
-      previousRoleId: String(previousRoleId),
-      previousRoleName: previous?.name ?? null,
+  const previous = await deps.prisma.role.findFirst({
+    where: { id: previousRoleId, orgId },
+  });
+  await deps.prisma.rbacAuditEvent.create({
+    data: {
+      orgId,
+      action: 'owner.bootstrap',
+      actorKind: 'operator',
+      actorLabel: input.operator,
+      targetUserId: user.id,
+      targetRoleId: ownerRoleId,
+      detail: {
+        email,
+        previousRoleId,
+        previousRoleName: previous?.name ?? null,
+      },
     },
   });
 
-  return {
-    orgId: String(orgId),
-    userId: String(user._id),
-    roleId: String(ownerRoleId),
-  };
+  return { orgId, userId: user.id, roleId: ownerRoleId };
 }

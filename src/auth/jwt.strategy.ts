@@ -1,12 +1,10 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InjectModel } from '@nestjs/mongoose';
 import { PassportStrategy } from '@nestjs/passport';
-import { Model } from 'mongoose';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import type { PermissionKey } from '@pulsefeedback/shared';
-import { Role, RoleDocument } from '../schemas/role.schema';
-import { User, UserDocument } from '../schemas/user.schema';
+import { PrismaService } from '../prisma/prisma.service';
+import { roleForPermissions } from '../prisma/role-permissions.util';
 import { effectivePermissions } from './effective-permissions';
 
 export type JwtPayload = {
@@ -20,8 +18,7 @@ export type JwtPayload = {
 export class JwtStrategy extends PassportStrategy(Strategy) {
   constructor(
     config: ConfigService,
-    @InjectModel(User.name) private readonly users: Model<UserDocument>,
-    @InjectModel(Role.name) private readonly roles: Model<RoleDocument>,
+    private readonly prisma: PrismaService,
   ) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
@@ -39,17 +36,19 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
    * immediately instead of keeping the permissions baked into an 8-hour token.
    */
   async validate(payload: JwtPayload) {
-    const user = await this.users.findById(payload.sub).lean();
+    const user = await this.prisma.user.findFirst({
+      where: { id: payload.sub, orgId: payload.orgId },
+    });
     if (!user) throw new UnauthorizedException();
-    const role = await this.roles
-      .findOne({ _id: user.roleId, orgId: user.orgId })
-      .lean();
+    const role = await this.prisma.role.findFirst({
+      where: { id: user.roleId, orgId: user.orgId },
+    });
     if (!role) throw new UnauthorizedException();
     return {
-      userId: String(user._id),
-      orgId: String(user.orgId),
-      roleId: String(user.roleId),
-      permissions: effectivePermissions(role),
+      userId: user.id,
+      orgId: user.orgId,
+      roleId: user.roleId,
+      permissions: effectivePermissions(roleForPermissions(role)),
     };
   }
 }

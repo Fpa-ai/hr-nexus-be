@@ -5,8 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import type {
   ConversationChatTurnResult,
   SessionConversation,
@@ -14,16 +13,24 @@ import type {
   SessionTopic,
 } from '@pulsefeedback/shared';
 import { AiService } from '../ai/ai.service';
-import { Conversation, ConversationDocument } from '../schemas/conversation.schema';
-import { SessionsService } from '../sessions/sessions.service';
-import { ResponsesService } from '../responses/responses.service';
 import { findBlockedMention, normalizeBlockedTopics } from '../ai/topic-guardrail';
+import { PrismaService } from '../prisma/prisma.service';
+import { ResponsesService } from '../responses/responses.service';
+import { SessionsService } from '../sessions/sessions.service';
+
+type ConvoMessage = {
+  role: 'user' | 'assistant';
+  content: string;
+  topicId: string | null;
+  createdAt: Date;
+};
+
+type TopicSummary = { topicId: string; text: string };
 
 @Injectable()
 export class ConversationsService {
   constructor(
-    @InjectModel(Conversation.name)
-    private readonly conversations: Model<ConversationDocument>,
+    private readonly prisma: PrismaService,
     private readonly sessionsService: SessionsService,
     private readonly responsesService: ResponsesService,
     private readonly ai: AiService,
@@ -33,13 +40,10 @@ export class ConversationsService {
     sessionId: string,
     actor: { userId: string; orgId: string },
   ): Promise<SessionConversation | null> {
-    const doc = await this.conversations
-      .findOne({
-        sessionId: new Types.ObjectId(sessionId),
-        userId: new Types.ObjectId(actor.userId),
-      })
-      .lean();
-    return doc ? this.toDto(doc as unknown as Record<string, unknown>) : null;
+    const doc = await this.prisma.conversation.findUnique({
+      where: { sessionId_userId: { sessionId, userId: actor.userId } },
+    });
+    return doc ? this.toDto(doc) : null;
   }
 
   async start(
@@ -57,15 +61,14 @@ export class ConversationsService {
       throw new ConflictException('You already completed this session');
     }
 
-    const existing = await this.conversations.findOne({
-      sessionId: new Types.ObjectId(sessionId),
-      userId: new Types.ObjectId(actor.userId),
+    const existing = await this.prisma.conversation.findUnique({
+      where: { sessionId_userId: { sessionId, userId: actor.userId } },
     });
     if (existing) {
       if (existing.status === 'completed' || existing.status === 'expired') {
         throw new ConflictException('This conversation is already finished');
       }
-      return this.toDto(existing.toObject() as unknown as Record<string, unknown>);
+      return this.toDto(existing);
     }
 
     const welcome = session.welcomeMessage?.trim()
@@ -77,25 +80,27 @@ export class ConversationsService {
         });
     const firstTopicId = agenda[0]?.id ?? null;
 
-    const created = await this.conversations.create({
-      orgId: new Types.ObjectId(actor.orgId),
-      sessionId: new Types.ObjectId(sessionId),
-      userId: new Types.ObjectId(actor.userId),
-      status: 'active',
-      currentTopicIndex: 0,
-      messages: [
-        {
-          role: 'assistant',
-          content: welcome,
-          topicId: firstTopicId,
-          createdAt: new Date(),
-        },
-      ],
-      topicSummaries: [],
-      responseId: null,
+    const created = await this.prisma.conversation.create({
+      data: {
+        orgId: actor.orgId,
+        sessionId,
+        userId: actor.userId,
+        status: 'active',
+        currentTopicIndex: 0,
+        messages: [
+          {
+            role: 'assistant',
+            content: welcome,
+            topicId: firstTopicId,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        topicSummaries: [],
+        responseId: null,
+      },
     });
 
-    return this.toDto(created.toObject() as unknown as Record<string, unknown>);
+    return this.toDto(created);
   }
 
   async chat(
@@ -109,30 +114,31 @@ export class ConversationsService {
     const session = await this.requireOpenOneOnOne(sessionId, actor);
     const topics = this.requireTopics(session.topics, session.blockedTopics);
 
-    let convo = await this.conversations.findOne({
-      sessionId: new Types.ObjectId(sessionId),
-      userId: new Types.ObjectId(actor.userId),
+    const row = await this.prisma.conversation.findUnique({
+      where: { sessionId_userId: { sessionId, userId: actor.userId } },
     });
-    if (!convo) {
+    if (!row) {
       throw new BadRequestException('Start the conversation first');
     }
-    if (convo.status === 'completed' || convo.status === 'expired') {
+    if (row.status === 'completed' || row.status === 'expired') {
       throw new ConflictException('This conversation is already finished');
     }
 
+    const messages = this.parseMessages(row.messages);
+    const topicSummaries = this.parseSummaries(row.topicSummaries);
+
     const currentIndex = Math.min(
-      Math.max(convo.currentTopicIndex ?? 0, 0),
+      Math.max(row.currentTopicIndex ?? 0, 0),
       Math.max(topics.length - 1, 0),
     );
     const currentTopic = topics[currentIndex] ?? null;
 
-    convo.messages.push({
+    messages.push({
       role: 'user',
       content: text,
       topicId: currentTopic?.id ?? null,
       createdAt: new Date(),
     });
-    convo.status = 'active';
 
     const turn = await this.ai.employeeDiscussionTurn({
       title: session.title,
@@ -140,7 +146,7 @@ export class ConversationsService {
       tone: session.tone,
       topics,
       currentTopicIndex: currentIndex,
-      messages: convo.messages.map((m) => ({
+      messages: messages.map((m) => ({
         role: m.role,
         content: m.content,
         topicId: m.topicId,
@@ -150,27 +156,23 @@ export class ConversationsService {
     });
 
     if (turn.topicComplete && turn.topicSummary && currentTopic) {
-      const already = convo.topicSummaries.some((s) => s.topicId === currentTopic.id);
+      const already = topicSummaries.some((s) => s.topicId === currentTopic.id);
       if (!already) {
-        convo.topicSummaries.push({
+        topicSummaries.push({
           topicId: currentTopic.id,
           text: turn.topicSummary,
         });
       }
     }
 
-    // Single-topic pacing: the index only moves when the current topic was completed, and by
-    // at most one. The agenda only ends when the FINAL topic is completed. Both are re-derived
-    // here (not trusted from the AI layer) so topicIndex can never skip or go out of bounds.
     const isLastTopic = currentIndex >= topics.length - 1;
     const agendaDone = Boolean(turn.topicComplete) && isLastTopic;
     const nextIndex =
       turn.topicComplete && !isLastTopic ? currentIndex + 1 : currentIndex;
 
-    convo.currentTopicIndex = nextIndex;
     const nextTopic = topics[nextIndex] ?? currentTopic;
 
-    convo.messages.push({
+    messages.push({
       role: 'assistant',
       content: turn.assistantMessage,
       topicId: nextTopic?.id ?? null,
@@ -178,35 +180,40 @@ export class ConversationsService {
     });
 
     let response: SessionResponse | null = null;
+    let responseId: string | null = row.responseId;
+    let status = row.status;
+
     if (agendaDone) {
-      // Ensure every topic has a summary before submitting.
       for (const t of topics) {
-        if (!convo.topicSummaries.some((s) => s.topicId === t.id)) {
-          convo.topicSummaries.push({
+        if (!topicSummaries.some((s) => s.topicId === t.id)) {
+          topicSummaries.push({
             topicId: t.id,
             text: 'Discussed during the AI 1:1 conversation.',
           });
         }
       }
-      response = await this.responsesService.submit(
-        sessionId,
-        actor,
-        {
-          answers: convo.topicSummaries.map((s) => ({
-            topicId: s.topicId,
-            text: s.text,
-          })),
-        },
-      );
-      convo.status = 'completed';
-      convo.responseId = new Types.ObjectId(response.id);
+      response = await this.responsesService.submit(sessionId, actor, {
+        answers: topicSummaries.map((s) => ({
+          topicId: s.topicId,
+          text: s.text,
+        })),
+      });
+      status = 'completed';
+      responseId = response.id;
     }
 
-    await convo.save();
+    const updated = await this.prisma.conversation.update({
+      where: { id: row.id },
+      data: {
+        status,
+        currentTopicIndex: nextIndex,
+        messages: this.serializeMessages(messages),
+        topicSummaries: topicSummaries as Prisma.InputJsonValue,
+        responseId,
+      },
+    });
 
-    const conversation = this.toDto(
-      convo.toObject() as unknown as Record<string, unknown>,
-    );
+    const conversation = this.toDto(updated);
 
     return {
       conversation,
@@ -217,6 +224,34 @@ export class ConversationsService {
       agendaComplete: agendaDone,
       response,
     };
+  }
+
+  private parseMessages(raw: unknown): ConvoMessage[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((m) => {
+      const row = m as Record<string, unknown>;
+      return {
+        role: row.role as 'user' | 'assistant',
+        content: String(row.content ?? ''),
+        topicId: row.topicId ? String(row.topicId) : null,
+        createdAt:
+          row.createdAt instanceof Date
+            ? row.createdAt
+            : new Date(String(row.createdAt ?? Date.now())),
+      };
+    });
+  }
+
+  private serializeMessages(messages: ConvoMessage[]): Prisma.InputJsonValue {
+    return messages.map((m) => ({
+      ...m,
+      createdAt: m.createdAt.toISOString(),
+    })) as Prisma.InputJsonValue;
+  }
+
+  private parseSummaries(raw: unknown): TopicSummary[] {
+    if (!Array.isArray(raw)) return [];
+    return raw as TopicSummary[];
   }
 
   private async requireOpenOneOnOne(
@@ -239,10 +274,7 @@ export class ConversationsService {
     return activated;
   }
 
-  /** A 1:1 needs at least one topic; otherwise there is nothing to pace through or complete. */
   private requireTopics(topics: SessionTopic[], blockedTopics?: string[]): SessionTopic[] {
-    // A session topic that itself names a blocked subject is never part of the agenda, so the
-    // facilitator can never be steered into it by the session's own configuration.
     const blocked = normalizeBlockedTopics(blockedTopics);
     const sorted = this.sortedTopics(topics).filter((t) => !findBlockedMention(t.title, blocked));
     if (!sorted.length) {
@@ -255,34 +287,41 @@ export class ConversationsService {
     return [...(topics ?? [])].sort((a, b) => a.order - b.order);
   }
 
-  private toDto(d: Record<string, unknown>): SessionConversation {
-    const createdAt =
-      d.createdAt instanceof Date ? d.createdAt.toISOString() : new Date().toISOString();
-    const updatedAt =
-      d.updatedAt instanceof Date ? d.updatedAt.toISOString() : createdAt;
+  private toDto(d: {
+    id: string;
+    orgId: string;
+    sessionId: string;
+    userId: string;
+    status: string;
+    currentTopicIndex: number;
+    messages: unknown;
+    topicSummaries: unknown;
+    responseId: string | null;
+    createdAt: Date;
+    updatedAt: Date;
+  }): SessionConversation {
+    const createdAt = d.createdAt.toISOString();
+    const updatedAt = d.updatedAt.toISOString();
 
     return {
-      id: String(d._id),
-      orgId: String(d.orgId),
-      sessionId: String(d.sessionId),
-      userId: String(d.userId),
+      id: d.id,
+      orgId: d.orgId,
+      sessionId: d.sessionId,
+      userId: d.userId,
       status: d.status as SessionConversation['status'],
-      currentTopicIndex: typeof d.currentTopicIndex === 'number' ? d.currentTopicIndex : 0,
+      currentTopicIndex: d.currentTopicIndex,
       messages: Array.isArray(d.messages)
         ? (d.messages as Array<Record<string, unknown>>).map((m) => ({
             role: m.role as 'user' | 'assistant',
             content: String(m.content ?? ''),
             topicId: m.topicId ? String(m.topicId) : null,
-            createdAt:
-              m.createdAt instanceof Date
-                ? m.createdAt.toISOString()
-                : createdAt,
+            createdAt: String(m.createdAt ?? createdAt),
           }))
         : [],
       topicSummaries: Array.isArray(d.topicSummaries)
         ? (d.topicSummaries as SessionConversation['topicSummaries'])
         : [],
-      responseId: d.responseId ? String(d.responseId) : null,
+      responseId: d.responseId,
       createdAt,
       updatedAt,
     };

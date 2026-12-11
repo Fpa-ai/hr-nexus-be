@@ -657,7 +657,7 @@ export interface ContactImportResult {
 export interface ApiHealth {
   status: 'ok' | 'degraded';
   service: string;
-  mongo: 'up' | 'down' | 'unknown';
+  postgres: 'up' | 'down' | 'unknown';
   redis: 'up' | 'down' | 'unknown';
   timestamp: string;
 }

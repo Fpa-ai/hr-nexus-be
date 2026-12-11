@@ -5,82 +5,68 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import {
   sessionJoinPath,
   type EmployeeAssignment,
   type SessionResponse,
 } from '@pulsefeedback/shared';
-import { Response, ResponseDocument } from '../schemas/response.schema';
-import { Session, SessionDocument } from '../schemas/session.schema';
+import { PrismaService } from '../prisma/prisma.service';
 import { SessionsService } from '../sessions/sessions.service';
 import { SubmitResponseDto } from './dto/submit-response.dto';
 
 @Injectable()
 export class ResponsesService {
   constructor(
-    @InjectModel(Response.name) private readonly responses: Model<ResponseDocument>,
-    @InjectModel(Session.name) private readonly sessions: Model<SessionDocument>,
+    private readonly prisma: PrismaService,
     private readonly sessionsService: SessionsService,
   ) {}
 
   async listAssignments(userId: string, orgId: string): Promise<EmployeeAssignment[]> {
-    // Soft-activate due scheduled sessions (stand-in for BullMQ start jobs).
-    await this.sessions.updateMany(
-      {
-        orgId: new Types.ObjectId(orgId),
+    await this.prisma.session.updateMany({
+      where: {
+        orgId,
         status: 'scheduled',
-        startAt: { $lte: new Date() },
-        assignedUserIds: userId,
+        startAt: { lte: new Date() },
+        assignedUserIds: { has: userId },
       },
-      { $set: { status: 'ongoing' } },
-    );
-
-    const sessions = await this.sessions
-      .find({
-        orgId: new Types.ObjectId(orgId),
-        status: { $in: ['ongoing', 'scheduled'] },
-        assignedUserIds: userId,
-      })
-      .sort({ endAt: 1 })
-      .lean();
-
-    const submitted = await this.responses
-      .find({
-        userId: new Types.ObjectId(userId),
-        sessionId: { $in: sessions.map((s) => s._id) },
-      })
-      .select('sessionId')
-      .lean();
-    const done = new Set(submitted.map((r) => String(r.sessionId)));
-
-    return sessions.map((s) => {
-      const id = String(s._id);
-      const type = s.type;
-      return {
-        id,
-        title: s.title,
-        type,
-        status: s.status,
-        endAt: s.endAt instanceof Date ? s.endAt.toISOString() : null,
-        topicsCount: Array.isArray(s.topics) ? s.topics.length : 0,
-        completedByMe: done.has(id),
-        joinPath: sessionJoinPath({ id, type }),
-      };
+      data: { status: 'ongoing' },
     });
+
+    const sessions = await this.prisma.session.findMany({
+      where: {
+        orgId,
+        status: { in: ['ongoing', 'scheduled'] },
+        assignedUserIds: { has: userId },
+      },
+      orderBy: { endAt: 'asc' },
+    });
+
+    const submitted = await this.prisma.response.findMany({
+      where: {
+        userId,
+        sessionId: { in: sessions.map((s) => s.id) },
+      },
+      select: { sessionId: true },
+    });
+    const done = new Set(submitted.map((r) => r.sessionId));
+
+    return sessions.map((s) => ({
+      id: s.id,
+      title: s.title,
+      type: s.type as EmployeeAssignment['type'],
+      status: s.status as EmployeeAssignment['status'],
+      endAt: s.endAt ? s.endAt.toISOString() : null,
+      topicsCount: Array.isArray(s.topics) ? (s.topics as unknown[]).length : 0,
+      completedByMe: done.has(s.id),
+      joinPath: sessionJoinPath({ id: s.id, type: s.type as 'one_on_one' | 'survey' }),
+    }));
   }
 
-  async getMine(
-    sessionId: string,
-    userId: string,
-  ): Promise<SessionResponse | null> {
-    const doc = await this.responses
-      .findOne({
-        sessionId: new Types.ObjectId(sessionId),
-        userId: new Types.ObjectId(userId),
-      })
-      .lean();
+  async getMine(sessionId: string, userId: string): Promise<SessionResponse | null> {
+    const doc = await this.prisma.response.findUnique({
+      where: { sessionId_userId: { sessionId, userId } },
+    });
     return doc ? this.toDto(doc) : null;
   }
 
@@ -97,14 +83,12 @@ export class ResponsesService {
     const closedReason = this.sessionsService.notAcceptingReason(activated);
     if (closedReason) throw new BadRequestException(closedReason);
 
-    // Same rule as the conversation gate, so a chat that was allowed to start can also submit.
     if (!this.sessionsService.isUserAssigned(activated, actor.userId)) {
       throw new ForbiddenException('You are not assigned to this session');
     }
 
-    const existing = await this.responses.findOne({
-      sessionId: new Types.ObjectId(sessionId),
-      userId: new Types.ObjectId(actor.userId),
+    const existing = await this.prisma.response.findUnique({
+      where: { sessionId_userId: { sessionId, userId: actor.userId } },
     });
     if (existing) {
       throw new ConflictException(
@@ -112,22 +96,22 @@ export class ResponsesService {
       );
     }
 
-    let created: ResponseDocument;
+    let created;
     try {
-      created = await this.responses.create({
-        orgId: new Types.ObjectId(actor.orgId),
-        sessionId: new Types.ObjectId(sessionId),
-        userId: new Types.ObjectId(actor.userId),
-        answers: dto.answers.map((a) => ({
-          topicId: a.topicId,
-          text: a.text.trim(),
-        })),
-        submittedAt: new Date(),
+      created = await this.prisma.response.create({
+        data: {
+          orgId: actor.orgId,
+          sessionId,
+          userId: actor.userId,
+          answers: dto.answers.map((a) => ({
+            topicId: a.topicId,
+            text: a.text.trim(),
+          })) as Prisma.InputJsonValue,
+          submittedAt: new Date(),
+        },
       });
     } catch (err) {
-      // Race backstop: two concurrent submits can both pass the findOne check above;
-      // the unique (sessionId, userId) index rejects the second insert with code 11000.
-      if ((err as { code?: number })?.code === 11000) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         throw new ConflictException('You already submitted a response for this session');
       }
       throw err;
@@ -135,48 +119,54 @@ export class ResponsesService {
 
     await this.bumpProgress(sessionId);
 
-    return this.toDto(created.toObject() as unknown as Record<string, unknown>);
+    return this.toDto(created);
   }
 
   private async bumpProgress(sessionId: string) {
-    const session = await this.sessions.findById(sessionId);
+    const session = await this.prisma.session.findUnique({ where: { id: sessionId } });
     if (!session) return;
 
-    const invited = Math.max(session.progress?.invited ?? 0, 1);
-    const completed = (session.progress?.completed ?? 0) + 1;
+    const progress = session.progress as {
+      invited?: number;
+      completed?: number;
+      percent?: number;
+      health?: string;
+    };
+    const invited = Math.max(progress?.invited ?? 0, 1);
+    const completed = (progress?.completed ?? 0) + 1;
     const percent = Math.min(100, Math.round((completed / invited) * 100));
     const health =
       percent >= 100 ? 'done' : percent < 40 ? 'behind' : ('on_track' as const);
 
-    session.progress = {
-      invited,
-      completed,
-      percent,
-      health,
-    };
-    if (percent >= 100 && session.status === 'ongoing') {
-      session.status = 'completed';
-    }
-    await session.save();
+    await this.prisma.session.update({
+      where: { id: sessionId },
+      data: {
+        progress: { invited, completed, percent, health },
+        ...(percent >= 100 && session.status === 'ongoing'
+          ? { status: 'completed' }
+          : {}),
+      },
+    });
   }
 
-  private toDto(d: Record<string, unknown>): SessionResponse {
-    const submittedAt =
-      d.submittedAt instanceof Date
-        ? d.submittedAt.toISOString()
-        : d.createdAt instanceof Date
-          ? d.createdAt.toISOString()
-          : new Date().toISOString();
-
+  private toDto(d: {
+    id: string;
+    orgId: string;
+    sessionId: string;
+    userId: string;
+    answers: unknown;
+    submittedAt: Date;
+    createdAt: Date;
+  }): SessionResponse {
     return {
-      id: String(d._id),
-      orgId: String(d.orgId),
-      sessionId: String(d.sessionId),
-      userId: String(d.userId),
+      id: d.id,
+      orgId: d.orgId,
+      sessionId: d.sessionId,
+      userId: d.userId,
       answers: Array.isArray(d.answers)
         ? (d.answers as SessionResponse['answers'])
         : [],
-      submittedAt,
+      submittedAt: d.submittedAt.toISOString(),
     };
   }
 }

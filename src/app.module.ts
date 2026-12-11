@@ -1,6 +1,6 @@
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { MongooseModule } from '@nestjs/mongoose';
+import { PrismaModule } from './prisma/prisma.module';
 import { HealthModule } from './health/health.module';
 import { RedisModule } from './redis/redis.module';
 import { RateLimitMiddleware } from './redis/rate-limit.middleware';
@@ -25,12 +25,7 @@ import { KnowledgeModule } from './knowledge/knowledge.module';
       isGlobal: true,
       envFilePath: ['.env', '../../.env'],
     }),
-    MongooseModule.forRootAsync({
-      inject: [ConfigService],
-      useFactory: (config: ConfigService) => ({
-        uri: config.get<string>('MONGODB_URI', 'mongodb://127.0.0.1:27017/hrnexus'),
-      }),
-    }),
+    PrismaModule,
     RedisModule,
     HealthModule,
     AuthModule,

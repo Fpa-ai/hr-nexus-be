@@ -1,18 +1,16 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import type { FeedbackSession, ReportTemplate, SessionReport } from '@pulsefeedback/shared';
 import { AiService } from '../ai/ai.service';
 import { normalizeBlockedTopics } from '../ai/topic-guardrail';
-import { Response, ResponseDocument } from '../schemas/response.schema';
-import { SessionReportDocument, SessionReportEntity } from '../schemas/session-report.schema';
+import { isDbId } from '../prisma/id.util';
+import { PrismaService } from '../prisma/prisma.service';
 import { SessionsService } from '../sessions/sessions.service';
 import { TemplatesService } from '../templates/templates.service';
 import type { SurveyReportContext } from './survey-report-synthesis';
 
 type Actor = { userId: string; orgId: string };
 
-/** Used only when an org has no summary template for surveys at all. */
 const BUILT_IN_SUMMARY: Pick<ReportTemplate, 'name' | 'kind'> & { id: null } = {
   id: null,
   name: 'Survey summary',
@@ -22,25 +20,17 @@ const BUILT_IN_SUMMARY: Pick<ReportTemplate, 'name' | 'kind'> & { id: null } = {
 @Injectable()
 export class ReportsService {
   constructor(
-    @InjectModel(SessionReportEntity.name)
-    private readonly reports: Model<SessionReportDocument>,
-    @InjectModel(Response.name)
-    private readonly responses: Model<ResponseDocument>,
+    private readonly prisma: PrismaService,
     private readonly sessionsService: SessionsService,
     private readonly templatesService: TemplatesService,
     private readonly ai: AiService,
   ) {}
 
-  /** The org's session, or 404 — an unknown id and another org's session look identical. */
   private async requireSession(orgId: string, sessionId: string): Promise<FeedbackSession> {
-    if (!Types.ObjectId.isValid(sessionId)) throw new NotFoundException('Session not found');
+    if (!isDbId(sessionId)) throw new NotFoundException('Session not found');
     return this.sessionsService.getOne(orgId, sessionId);
   }
 
-  /**
-   * Template precedence: explicit override → the session's own → the org's/system summary template
-   * for surveys → a built-in summary. An id that isn't usable is a 400, never a silent fallback.
-   */
   private async resolveTemplate(
     orgId: string,
     session: FeedbackSession,
@@ -76,19 +66,19 @@ export class ReportsService {
       );
     }
 
-    const submitted = await this.responses
-      .find({ sessionId: new Types.ObjectId(sessionId), orgId: new Types.ObjectId(actor.orgId) })
-      .lean();
+    const submitted = await this.prisma.response.findMany({
+      where: { sessionId, orgId: actor.orgId },
+    });
     if (!submitted.length) {
       throw new BadRequestException('This survey has no submitted responses to report on');
     }
 
     const template = await this.resolveTemplate(actor.orgId, session, input.reportTemplateId);
 
-    // Answers only — never user ids — so findings can't be traced to a respondent.
     const answers: Record<string, string[]> = {};
     for (const r of submitted) {
-      for (const a of r.answers ?? []) (answers[a.topicId] ??= []).push(a.text);
+      const rows = Array.isArray(r.answers) ? (r.answers as { topicId: string; text: string }[]) : [];
+      for (const a of rows) (answers[a.topicId] ??= []).push(a.text);
     }
 
     const ctx: SurveyReportContext = {
@@ -106,69 +96,102 @@ export class ReportsService {
 
     const { content, source } = await this.ai.generateSurveyReport(ctx, actor.orgId);
     const percent = Math.min(100, Math.round((ctx.responded / ctx.invited) * 100));
+    const participation = { invited: ctx.invited, responded: ctx.responded, percent };
 
-    const doc = await this.reports
-      .findOneAndUpdate(
-        { orgId: new Types.ObjectId(actor.orgId), sessionId: new Types.ObjectId(sessionId) },
-        {
-          $set: {
+    const existing = await this.prisma.sessionReport.findUnique({
+      where: { orgId_sessionId: { orgId: actor.orgId, sessionId } },
+    });
+
+    const doc = existing
+      ? await this.prisma.sessionReport.update({
+          where: { id: existing.id },
+          data: {
             sessionTitle: session.title,
             templateId: template.id,
             templateName: template.name,
             templateKind: template.kind,
             source,
             generatedAt: new Date(),
-            generatedBy: new Types.ObjectId(actor.userId),
-            participation: { invited: ctx.invited, responded: ctx.responded, percent },
+            generatedBy: actor.userId,
+            participation,
             executiveSummary: content.executiveSummary,
-            themes: content.themes,
-            topicFindings: content.topicFindings,
+            themes: content.themes as unknown as Prisma.InputJsonValue,
+            topicFindings: content.topicFindings as unknown as Prisma.InputJsonValue,
             recommendedActions: content.recommendedActions,
+            version: { increment: 1 },
           },
-          $inc: { version: 1 },
-        },
-        { upsert: true, new: true, setDefaultsOnInsert: true },
-      )
-      .lean();
-    return this.toDto(doc as unknown as Record<string, unknown>);
+        })
+      : await this.prisma.sessionReport.create({
+          data: {
+            orgId: actor.orgId,
+            sessionId,
+            sessionTitle: session.title,
+            templateId: template.id,
+            templateName: template.name,
+            templateKind: template.kind,
+            source,
+            generatedAt: new Date(),
+            generatedBy: actor.userId,
+            participation,
+            executiveSummary: content.executiveSummary,
+            themes: content.themes as unknown as Prisma.InputJsonValue,
+            topicFindings: content.topicFindings as unknown as Prisma.InputJsonValue,
+            recommendedActions: content.recommendedActions,
+            version: 1,
+          },
+        });
+
+    return this.toDto(doc);
   }
 
-  /** The stored report, so the dashboard can render it immediately and on reload. */
   async getForSession(orgId: string, sessionId: string): Promise<SessionReport> {
     await this.requireSession(orgId, sessionId);
-    const doc = await this.reports
-      .findOne({ orgId: new Types.ObjectId(orgId), sessionId: new Types.ObjectId(sessionId) })
-      .lean();
+    const doc = await this.prisma.sessionReport.findUnique({
+      where: { orgId_sessionId: { orgId, sessionId } },
+    });
     if (!doc) throw new NotFoundException('No report has been generated for this session yet');
-    return this.toDto(doc as unknown as Record<string, unknown>);
+    return this.toDto(doc);
   }
 
-  private toDto(d: Record<string, unknown>): SessionReport {
-    const when = d.generatedAt instanceof Date ? d.generatedAt : new Date();
+  private toDto(d: {
+    id: string;
+    sessionId: string;
+    sessionTitle: string;
+    templateId: string | null;
+    templateName: string;
+    templateKind: string;
+    source: string;
+    version: number;
+    generatedAt: Date;
+    generatedBy: string;
+    participation: unknown;
+    executiveSummary: string;
+    themes: unknown;
+    topicFindings: unknown;
+    recommendedActions: string[];
+  }): SessionReport {
     return {
-      id: String(d._id),
-      sessionId: String(d.sessionId),
-      sessionTitle: String(d.sessionTitle ?? ''),
-      templateId: (d.templateId as string | null) ?? null,
-      templateName: String(d.templateName ?? ''),
-      templateKind: (d.templateKind as SessionReport['templateKind']) ?? 'summary',
-      source: (d.source as SessionReport['source']) ?? 'heuristic',
-      version: typeof d.version === 'number' ? d.version : 1,
-      generatedAt: when.toISOString(),
-      generatedBy: String(d.generatedBy ?? ''),
+      id: d.id,
+      sessionId: d.sessionId,
+      sessionTitle: d.sessionTitle,
+      templateId: d.templateId,
+      templateName: d.templateName,
+      templateKind: d.templateKind as SessionReport['templateKind'],
+      source: d.source as SessionReport['source'],
+      version: d.version,
+      generatedAt: d.generatedAt.toISOString(),
+      generatedBy: d.generatedBy,
       participation: (d.participation as SessionReport['participation']) ?? {
         invited: 0,
         responded: 0,
         percent: 0,
       },
-      executiveSummary: String(d.executiveSummary ?? ''),
+      executiveSummary: d.executiveSummary,
       themes: Array.isArray(d.themes) ? (d.themes as SessionReport['themes']) : [],
       topicFindings: Array.isArray(d.topicFindings)
         ? (d.topicFindings as SessionReport['topicFindings'])
         : [],
-      recommendedActions: Array.isArray(d.recommendedActions)
-        ? (d.recommendedActions as string[])
-        : [],
+      recommendedActions: d.recommendedActions ?? [],
     };
   }
 }
