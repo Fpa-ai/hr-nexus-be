@@ -6,8 +6,7 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import type {
   Campaign as CampaignDto,
   CampaignDetail,
@@ -20,24 +19,26 @@ import type {
   SessionTopic,
   SessionType,
 } from '@pulsefeedback/shared';
+import { isDbId } from '../prisma/id.util';
+import { PrismaService } from '../prisma/prisma.service';
+import { sessionToFeedbackSession } from '../prisma/session-map.util';
 import {
-  Campaign,
-  CampaignDocument,
-  Session,
-  SessionDocument,
-} from '../schemas/session.schema';
-import {
-  SessionTemplate,
-  SessionTemplateDocument,
-} from '../schemas/session-template.schema';
+  canClaimStep1Draft,
+  findFirstLinkedStep,
+  linkedSequenceJson,
+  parseLinkedSequence,
+  patchLinkedStep,
+  stepDraftedAtIso,
+  type StoredLinkedStep,
+} from '../prisma/campaign-linked.util';
 import { AiService } from '../ai/ai.service';
-import { sessionTemplateAccessFilter } from '../templates/templates.service';
+import { sessionTemplateAccessWhere } from '../templates/templates.service';
 import {
   buildCampaignProgress,
   sessionProgress,
   type SessionCounts,
 } from './campaign-progress';
-import { buildCampaignSummary } from './campaign-summary';
+import { buildCampaignSummary, type SummarySession } from './campaign-summary';
 import { launchStatusFor, parseLaunchWindow, resolveCampaignStatus, toMs } from './campaign-status';
 import { assertRecurrenceEnd, resolveRecurrenceForCreate } from './campaign-recurrence';
 import {
@@ -54,11 +55,7 @@ function trimOrNull(v: string | null | undefined): string | null {
 }
 
 /** A linked step as stored: the shared step plus the id of the child Session it owns. */
-type StoredLinkedStep = Omit<LinkedSequenceStep, 'sessionId' | 'aiDraftedAt'> & {
-  sessionId: Types.ObjectId | null;
-  aiDraftedAt?: Date | null;
-  aiDraftClaimedAt?: Date | null;
-};
+
 
 /** How long AI gets to answer before Step 1 generation is treated as failed. */
 const STEP1_AI_TIMEOUT_MS = 30_000;
@@ -78,44 +75,39 @@ export class CampaignsService {
   private readonly logger = new Logger(CampaignsService.name);
 
   constructor(
-    @InjectModel(Campaign.name) private readonly campaigns: Model<CampaignDocument>,
-    @InjectModel(Session.name) private readonly sessions: Model<SessionDocument>,
-    @InjectModel(SessionTemplate.name)
-    private readonly templates: Model<SessionTemplateDocument>,
+    private readonly prisma: PrismaService,
     private readonly ai: AiService,
   ) {}
 
   async list(orgId: string): Promise<CampaignListResponse> {
-    const docs = await this.campaigns
-      .find({ orgId: new Types.ObjectId(orgId) })
-      .sort({ updatedAt: -1 })
-      .limit(100)
-      .lean();
-    // One clock reading per request: the persisted status, child sessions and DTOs all agree.
+    const docs = await this.prisma.campaign.findMany({
+      where: { orgId },
+      orderBy: { updatedAt: 'desc' },
+      take: 100,
+    });
     const nowMs = Date.now();
     await this.syncLaunchedStatuses(orgId, docs, nowMs);
-    // One grouped read for every listed campaign (no per-campaign queries), org-scoped.
-    const childSessions = docs.length
-      ? await this.sessions
-          .find(
-            {
-              orgId: new Types.ObjectId(orgId),
-              campaignId: { $in: docs.map((d) => d._id) },
-            },
-            { campaignId: 1, progress: 1 },
-          )
-          .lean()
+    const campaignIds = docs.map((d) => d.id);
+    const childSessions = campaignIds.length
+      ? await this.prisma.session.findMany({
+          where: { orgId, campaignId: { in: campaignIds } },
+          select: { id: true, campaignId: true, progress: true },
+        })
       : [];
     const byCampaign = new Map<string, SessionCounts[]>();
     for (const s of childSessions) {
-      const key = String(s.campaignId);
-      const bucket = byCampaign.get(key);
-      if (bucket) bucket.push(s);
-      else byCampaign.set(key, [s]);
+      if (!s.campaignId) continue;
+      const row: SessionCounts = {
+        _id: s.id,
+        progress: s.progress as SessionCounts['progress'],
+      };
+      const bucket = byCampaign.get(s.campaignId);
+      if (bucket) bucket.push(row);
+      else byCampaign.set(s.campaignId, [row]);
     }
     const items = docs.map((d) => ({
       ...this.toDto(d, nowMs),
-      progress: buildCampaignProgress(byCampaign.get(String(d._id)) ?? []),
+      progress: buildCampaignProgress(byCampaign.get(d.id) ?? []),
     }));
     return {
       items,
@@ -129,24 +121,35 @@ export class CampaignsService {
 
   async getOne(orgId: string, id: string): Promise<CampaignDetail> {
     // A malformed id is simply "not found" (it would otherwise surface as a 500 cast error).
-    if (!Types.ObjectId.isValid(id)) throw new NotFoundException('Program not found');
-    const doc = await this.campaigns
-      .findOne({ _id: id, orgId: new Types.ObjectId(orgId) })
-      .lean();
+    if (!isDbId(id)) throw new NotFoundException('Program not found');
+    const doc = await this.prisma.campaign.findFirst({ where: { id, orgId } });
     if (!doc) throw new NotFoundException('Program not found');
     const nowMs = Date.now();
     await this.syncLaunchedStatuses(orgId, [doc], nowMs);
-    const sessions = await this.sessions
-      .find({ orgId: new Types.ObjectId(orgId), campaignId: new Types.ObjectId(id) })
-      .sort({ startAt: 1, createdAt: 1 })
-      .lean();
+    const sessions = await this.prisma.session.findMany({
+      where: { orgId, campaignId: id },
+      orderBy: [{ startAt: 'asc' }, { createdAt: 'asc' }],
+    });
+    const counts: SessionCounts[] = sessions.map((s) => ({
+      _id: s.id,
+      progress: s.progress as SessionCounts['progress'],
+    }));
     return {
       ...this.toDto(doc, nowMs),
-      progress: buildCampaignProgress(sessions),
-      sessions: sessions.map((s) => this.sessionToDto(s)),
-      sessionProgress: sessions.map((s) => sessionProgress(s)),
-      // Same sessions, same clock reading as the DTO status above: one query feeds everything.
-      summary: buildCampaignSummary(String(doc.status), sessions, nowMs),
+      progress: buildCampaignProgress(counts),
+      sessions: sessions.map((s) => sessionToFeedbackSession(s)),
+      sessionProgress: counts.map((s) => sessionProgress(s)),
+      summary: buildCampaignSummary(
+        String(doc.status),
+        sessions.map((s) => ({
+          _id: s.id,
+          status: s.status,
+          type: s.type,
+          endAt: s.endAt,
+          progress: s.progress as SummarySession['progress'],
+        })),
+        nowMs,
+      ),
     };
   }
 
@@ -190,20 +193,20 @@ export class CampaignsService {
     let topics: SessionTopic[] = [];
     let goalPrompt: string | null = null;
     let tone: string | null = null;
-    let templateId: Types.ObjectId | null = null;
+    let templateId: string | null = null;
 
     if (dto.sessionTemplateId) {
-      const tpl = await this.templates
-        .findOne({
-          $and: [
-            { _id: dto.sessionTemplateId, status: { $ne: 'archived' } },
-            sessionTemplateAccessFilter(actor),
+      const tpl = await this.prisma.sessionTemplate.findFirst({
+        where: {
+          AND: [
+            { id: dto.sessionTemplateId, status: { not: 'archived' } },
+            sessionTemplateAccessWhere(actor),
           ],
-        })
-        .lean();
+        },
+      });
       if (!tpl) throw new NotFoundException('Session template not found');
       topics = Array.isArray(tpl.topics)
-        ? (tpl.topics as SessionTopic[]).map((t, i) => ({
+        ? (tpl.topics as unknown as SessionTopic[]).map((t, i) => ({
             id: t.id || `t${i + 1}`,
             title: t.title,
             order: t.order ?? i + 1,
@@ -211,9 +214,9 @@ export class CampaignsService {
             ...(t.options?.length ? { options: t.options } : {}),
           }))
         : [];
-      goalPrompt = (tpl.goalPrompt as string | null) ?? null;
-      tone = (tpl.tone as string | null) ?? null;
-      templateId = tpl._id as Types.ObjectId;
+      goalPrompt = tpl.goalPrompt ?? null;
+      tone = tpl.tone ?? null;
+      templateId = tpl.id;
     }
 
     const linkedSequence: StoredLinkedStep[] =
@@ -231,107 +234,114 @@ export class CampaignsService {
 
     // Session i is created for linkedSteps[i], so pin each step to its own session id up front.
     // linkedSteps shares objects with linkedSequence, so the stored sequence carries the link too.
-    const sessionIds = Array.from({ length: sessionCount }, () => new Types.ObjectId());
-    linkedSteps.forEach((step, i) => {
-      step.sessionId = sessionIds[i] ?? null;
-    });
-
-    const campaign = await this.campaigns.create({
-      orgId: new Types.ObjectId(actor.orgId),
-      title,
-      type: dto.type,
-      objective,
-      background: trimOrNull(dto.background),
-      targetAudience: trimOrNull(dto.targetAudience),
-      intendedDecision: trimOrNull(dto.intendedDecision),
-      status: 'draft',
-      startAt: dto.startAt ? new Date(dto.startAt) : null,
-      endAt: dto.endAt ? new Date(dto.endAt) : null,
-      createdBy: new Types.ObjectId(actor.userId),
-      createdByName: actor.name,
-      cadence: recurrence?.cadence ?? null,
-      recurrenceEndAt: recurrence?.recurrenceEndAt ?? null,
-      recurringMode:
-        dto.type === 'recurring' ? (dto.recurringMode ?? 'unlinked') : null,
-      masterPrompt: dto.type === 'linked' ? (dto.masterPrompt ?? null) : null,
-      linkedSequence,
-      sessionTemplateId: templateId,
-      sessionsCompleted: 0,
-      sessionsTotal: sessionCount,
-      percent: 0,
-      health: 'no_schedule' as HealthStatus,
-    });
-
     const baseStart = dto.startAt ? new Date(dto.startAt) : new Date();
     const windowMs = 14 * 24 * 60 * 60 * 1000;
-    const sessionDocs = [];
+    const defaultTopics =
+      topics.length > 0
+        ? topics
+        : [
+            { id: 't1', title: 'Opening check-in', order: 1 },
+            { id: 't2', title: 'Core feedback', order: 2 },
+            { id: 't3', title: 'Next steps', order: 3 },
+          ];
+    const defaultProgress = {
+      invited: 0,
+      completed: 0,
+      percent: 0,
+      health: 'no_schedule',
+    };
 
-    for (let i = 0; i < sessionCount; i++) {
-      // Independent sessions run side by side in the same window; others are staggered.
-      const slot = dto.type === 'independent' ? 0 : i;
-      const startAt = new Date(baseStart.getTime() + slot * windowMs);
-      const endAt = new Date(startAt.getTime() + windowMs - 24 * 60 * 60 * 1000);
-      const linkedStep = linkedSteps[i];
-      const label =
-        sessionTitles
-          ? sessionTitles[i]
-          : dto.type === 'recurring'
-          ? `${title} — Round ${i + 1}`
-          : linkedStep
-            ? `${title} — ${linkedStep.title}`
-            : sessionCount > 1
-              ? `${title} — Session ${i + 1}`
-              : title;
-      sessionDocs.push({
-        _id: sessionIds[i],
-        orgId: new Types.ObjectId(actor.orgId),
-        title: label,
-        type: sessionType,
-        status: 'draft' as const,
-        startAt,
-        endAt,
-        createdBy: new Types.ObjectId(actor.userId),
-        createdByName: actor.name,
-        campaignId: campaign._id,
-        progress: { invited: 0, completed: 0, percent: 0, health: 'no_schedule' },
-        favorite: false,
-        topics: topics.length
-          ? topics
-          : [
-              { id: 't1', title: 'Opening check-in', order: 1 },
-              { id: 't2', title: 'Core feedback', order: 2 },
-              { id: 't3', title: 'Next steps', order: 3 },
-            ],
-        goalPrompt: goalPrompt ?? `Feedback for ${title}`,
-        wizardStep: 'schedule',
-        entryMode: 'blank',
-        tone,
-        reportTemplateId: null,
-        participantIds: [],
-      });
-    }
-
-    // Single-node Mongo has no transactions: undo the parent and any children on failure.
+    let campaignId = '';
     try {
-      if (sessionDocs.length) {
-        await this.sessions.insertMany(sessionDocs);
-      }
-      await this.recomputeRollup(actor.orgId, String(campaign._id));
+      campaignId = await this.prisma.$transaction(async (tx) => {
+        const campaign = await tx.campaign.create({
+          data: {
+            orgId: actor.orgId,
+            title,
+            type: dto.type,
+            objective,
+            background: trimOrNull(dto.background),
+            targetAudience: trimOrNull(dto.targetAudience),
+            intendedDecision: trimOrNull(dto.intendedDecision),
+            status: 'draft',
+            startAt: dto.startAt ? new Date(dto.startAt) : null,
+            endAt: dto.endAt ? new Date(dto.endAt) : null,
+            createdBy: actor.userId,
+            createdByName: actor.name,
+            cadence: recurrence?.cadence ?? null,
+            recurrenceEndAt: recurrence?.recurrenceEndAt ?? null,
+            recurringMode:
+              dto.type === 'recurring' ? (dto.recurringMode ?? 'unlinked') : null,
+            masterPrompt: dto.type === 'linked' ? (dto.masterPrompt ?? null) : null,
+            linkedSequence: linkedSequenceJson(linkedSteps),
+            sessionTemplateId: templateId,
+            sessionsCompleted: 0,
+            sessionsTotal: sessionCount,
+            percent: 0,
+            health: 'no_schedule',
+          },
+        });
+
+        for (let i = 0; i < sessionCount; i++) {
+          const slot = dto.type === 'independent' ? 0 : i;
+          const startAt = new Date(baseStart.getTime() + slot * windowMs);
+          const endAt = new Date(startAt.getTime() + windowMs - 24 * 60 * 60 * 1000);
+          const linkedStep = linkedSteps[i];
+          const label =
+            sessionTitles
+              ? sessionTitles[i]
+              : dto.type === 'recurring'
+                ? `${title} — Round ${i + 1}`
+                : linkedStep
+                  ? `${title} — ${linkedStep.title}`
+                  : sessionCount > 1
+                    ? `${title} — Session ${i + 1}`
+                    : title;
+          const sess = await tx.session.create({
+            data: {
+              orgId: actor.orgId,
+              title: label,
+              type: sessionType,
+              status: 'draft',
+              startAt,
+              endAt,
+              createdBy: actor.userId,
+              createdByName: actor.name,
+              campaignId: campaign.id,
+              progress: defaultProgress as unknown as Prisma.InputJsonValue,
+              topics: defaultTopics as unknown as Prisma.InputJsonValue,
+              goalPrompt: goalPrompt ?? `Feedback for ${title}`,
+              wizardStep: 'schedule',
+              entryMode: 'blank',
+              tone,
+            },
+          });
+          if (linkedStep) linkedStep.sessionId = sess.id;
+        }
+
+        if (linkedSteps.length) {
+          await tx.campaign.update({
+            where: { id: campaign.id },
+            data: { linkedSequence: linkedSequenceJson(linkedSteps) },
+          });
+        }
+        return campaign.id;
+      });
+      await this.recomputeRollup(actor.orgId, campaignId);
     } catch (err) {
-      await this.rollbackCreate(actor.orgId, campaign._id);
+      if (campaignId) await this.rollbackCreate(actor.orgId, campaignId);
       throw err;
     }
-    return this.getOne(actor.orgId, String(campaign._id));
+    return this.getOne(actor.orgId, campaignId);
   }
 
-  private async rollbackCreate(orgId: string, campaignId: Types.ObjectId): Promise<void> {
-    const org = new Types.ObjectId(orgId);
+  private async rollbackCreate(orgId: string, campaignId: string): Promise<void> {
     try {
-      await this.sessions.deleteMany({ orgId: org, campaignId });
-      await this.campaigns.deleteOne({ _id: campaignId, orgId: org });
+      await this.prisma.session.deleteMany({ where: { orgId, campaignId } });
+      await this.prisma.campaign.deleteMany({ where: { id: campaignId, orgId } });
     } catch (cleanupErr) {
       this.logger.error(
-        `Failed to roll back program ${String(campaignId)}: ${String(cleanupErr)}`,
+        `Failed to roll back program ${campaignId}: ${String(cleanupErr)}`,
       );
     }
   }
@@ -341,7 +351,7 @@ export class CampaignsService {
     id: string,
     dto: UpdateCampaignDto,
   ): Promise<CampaignDetail> {
-    const updates: Record<string, unknown> = {};
+    const updates: Prisma.CampaignUpdateInput = {};
 
     // The brief, the step list and the launch window all depend on what the campaign already is.
     const needsExisting =
@@ -353,7 +363,7 @@ export class CampaignsService {
       dto.recurrenceEndAt !== undefined ||
       dto.status !== undefined;
     const existing = needsExisting
-      ? await this.campaigns.findOne({ _id: id, orgId: new Types.ObjectId(orgId) }).lean()
+      ? await this.prisma.campaign.findFirst({ where: { id, orgId } })
       : null;
     if (needsExisting && !existing) {
       throw new NotFoundException('Program not found');
@@ -390,9 +400,9 @@ export class CampaignsService {
     if (dto.linkedSequence !== undefined) {
       // Clients never send sessionId, so carry the server-owned step→session link over by step id.
       const prior = new Map<string, StoredLinkedStep>(
-        ((existing?.linkedSequence ?? []) as StoredLinkedStep[]).map((s) => [s.id, s]),
+        parseLinkedSequence(existing?.linkedSequence).map((s) => [s.id, s]),
       );
-      updates.linkedSequence = dto.linkedSequence.map((s, i) => {
+      const nextSequence = dto.linkedSequence.map((s, i) => {
         const stepId = s.id || `step${i + 1}`;
         const was = prior.get(stepId);
         return {
@@ -404,6 +414,7 @@ export class CampaignsService {
           aiDraftClaimedAt: was?.aiDraftClaimedAt ?? null,
         };
       });
+      updates.linkedSequence = linkedSequenceJson(nextSequence);
     }
     if (dto.startAt !== undefined) updates.startAt = dto.startAt ? new Date(dto.startAt) : null;
     if (dto.endAt !== undefined) updates.endAt = dto.endAt ? new Date(dto.endAt) : null;
@@ -444,18 +455,15 @@ export class CampaignsService {
     }
     if (dto.sessionTemplateId !== undefined) {
       updates.sessionTemplateId = dto.sessionTemplateId
-        ? new Types.ObjectId(dto.sessionTemplateId)
+        ? dto.sessionTemplateId
         : null;
     }
 
-    const doc = await this.campaigns
-      .findOneAndUpdate(
-        { _id: id, orgId: new Types.ObjectId(orgId) },
-        { $set: updates },
-        { new: true },
-      )
-      .lean();
-    if (!doc) throw new NotFoundException('Program not found');
+    const updated = await this.prisma.campaign.updateMany({
+      where: { id, orgId },
+      data: updates,
+    });
+    if (updated.count === 0) throw new NotFoundException('Program not found');
     return this.getOne(orgId, id);
   }
 
@@ -488,43 +496,49 @@ export class CampaignsService {
     // a window that has already ended (only possible from a stored endAt) → completed.
     const launchStatus = launchStatusFor(startMs, endMs, nowMs);
 
-    await this.campaigns.updateOne(
-      { _id: id, orgId: new Types.ObjectId(orgId) },
-      {
-        $set: {
-          status: launchStatus,
-          startAt: new Date(startAt),
-          endAt: new Date(endAt),
-          health: 'on_track',
-        },
+    await this.prisma.campaign.updateMany({
+      where: { id, orgId },
+      data: {
+        status: launchStatus,
+        startAt: new Date(startAt),
+        endAt: new Date(endAt),
+        health: 'on_track',
       },
-    );
+    });
 
-    const childSessions = await this.sessions
-      .find({ orgId: new Types.ObjectId(orgId), campaignId: new Types.ObjectId(id) })
-      .sort({ startAt: 1, createdAt: 1 });
+    const childSessions = await this.prisma.session.findMany({
+      where: { orgId, campaignId: id },
+      orderBy: [{ startAt: 'asc' }, { createdAt: 'asc' }],
+    });
 
     const base = new Date(startAt).getTime();
     const windowMs = 14 * 24 * 60 * 60 * 1000;
     for (let i = 0; i < childSessions.length; i++) {
       const s = childSessions[i];
-      // Independent sessions run side by side, so each takes the first slot.
       const slot = detail.type === 'independent' ? 0 : i;
       const sStart = new Date(base + slot * windowMs);
       const sEnd = new Date(sStart.getTime() + windowMs - 24 * 60 * 60 * 1000);
-      s.status =
+      const status =
         launchStatus === 'completed'
           ? 'completed'
           : slot === 0 && launchStatus === 'ongoing'
             ? 'ongoing'
             : 'scheduled';
-      s.startAt = sStart;
-      s.endAt = sEnd;
-      s.progress = {
-        ...s.progress,
+      const progress = {
+        ...(typeof s.progress === 'object' && s.progress !== null && !Array.isArray(s.progress)
+          ? (s.progress as Record<string, unknown>)
+          : {}),
         health: slot === 0 ? 'on_track' : 'no_schedule',
       };
-      await s.save();
+      await this.prisma.session.update({
+        where: { id: s.id },
+        data: {
+          status,
+          startAt: sStart,
+          endAt: sEnd,
+          progress: progress as unknown as Prisma.InputJsonValue,
+        },
+      });
     }
 
     await this.recomputeRollup(orgId, id);
@@ -541,36 +555,39 @@ export class CampaignsService {
    */
   private async syncLaunchedStatuses(
     orgId: string,
-    docs: Array<Record<string, unknown>>,
+    docs: Array<{ id: string; status: string; startAt: Date | null; endAt: Date | null }>,
     nowMs: number,
   ): Promise<void> {
-    const org = new Types.ObjectId(orgId);
     const launched = docs.filter((d) => d.status === 'scheduled' || d.status === 'ongoing');
     if (launched.length === 0) return;
     try {
       const writes: Array<Promise<unknown>> = [];
       for (const d of launched) {
-        const stored = d.status as string;
-        const effective = resolveCampaignStatus(stored, toMs(d.startAt as Date), toMs(d.endAt as Date), nowMs);
+        const stored = d.status;
+        const effective = resolveCampaignStatus(
+          stored,
+          toMs(d.startAt),
+          toMs(d.endAt),
+          nowMs,
+        );
         if (effective === stored) continue;
-        // Matching on the stored status keeps this from clobbering a concurrent launch/edit.
         writes.push(
-          this.campaigns.updateOne(
-            { _id: d._id, orgId: org, status: stored },
-            { $set: { status: effective } },
-          ),
+          this.prisma.campaign.updateMany({
+            where: { id: d.id, orgId, status: stored },
+            data: { status: effective },
+          }),
         );
       }
       await Promise.all(writes);
-      await this.sessions.updateMany(
-        {
-          orgId: org,
-          campaignId: { $in: launched.map((d) => d._id) },
+      await this.prisma.session.updateMany({
+        where: {
+          orgId,
+          campaignId: { in: launched.map((d) => d.id) },
           status: 'scheduled',
-          startAt: { $lte: new Date(nowMs) },
+          startAt: { lte: new Date(nowMs) },
         },
-        { $set: { status: 'ongoing' } },
-      );
+        data: { status: 'ongoing' },
+      });
     } catch (err) {
       this.logger.warn(`Could not persist campaign status for org ${orgId}: ${String(err)}`);
     }
@@ -608,8 +625,8 @@ export class CampaignsService {
     actor: { orgId: string; roleId?: string | null },
     id: string,
   ): Promise<GenerateStep1Result> {
-    const orgId = new Types.ObjectId(actor.orgId);
-    const campaign = await this.campaigns.findOne({ _id: id, orgId }).lean();
+    const orgId = actor.orgId;
+    const campaign = await this.prisma.campaign.findFirst({ where: { id, orgId } });
     if (!campaign) throw new NotFoundException('Program not found');
     if (campaign.type !== 'linked') {
       throw new BadRequestException('Only linked programs can draft Step 1 with AI');
@@ -617,17 +634,18 @@ export class CampaignsService {
     const brief = campaign.masterPrompt ?? '';
     if (!brief.trim()) throw new BadRequestException('Master Prompt is required to draft Step 1');
 
-    const steps = (campaign.linkedSequence ?? []) as StoredLinkedStep[];
+    const steps = parseLinkedSequence(campaign.linkedSequence);
     if (steps.length === 0) throw new BadRequestException('This program has no steps');
-    const step1 = steps.reduce((a, b) => (b.order < a.order ? b : a));
-    if (!step1.sessionId) {
+    const step1 = findFirstLinkedStep(steps);
+    if (!step1?.sessionId) {
       throw new ConflictException(
         'Step 1 is not linked to a session (this program predates AI drafting)',
       );
     }
 
-    const childFilter = { _id: step1.sessionId, orgId, campaignId: campaign._id };
-    const session = await this.sessions.findOne(childFilter).lean();
+    const session = await this.prisma.session.findFirst({
+      where: { id: step1.sessionId, orgId, campaignId: campaign.id },
+    });
     if (!session) throw new NotFoundException('Step 1 session not found');
 
     if (step1.aiDraftedAt) {
@@ -637,34 +655,16 @@ export class CampaignsService {
       throw new ConflictException('Step 1 session is no longer a draft');
     }
 
-    // Claim Step 1 atomically so two requests can't both call AI and both write.
-    const now = new Date();
-    const claim = await this.campaigns.updateOne(
-      {
-        _id: campaign._id,
-        orgId,
-        linkedSequence: {
-          $elemMatch: {
-            id: step1.id,
-            aiDraftedAt: null,
-            $or: [
-              { aiDraftClaimedAt: null },
-              { aiDraftClaimedAt: { $lt: new Date(now.getTime() - STEP1_CLAIM_TTL_MS) } },
-            ],
-          },
-        },
-      },
-      { $set: { 'linkedSequence.$[s].aiDraftClaimedAt': now } },
-      { arrayFilters: [{ 's.id': step1.id }] },
-    );
-    if (claim.matchedCount === 0) {
-      // Lost the race: either someone just finished (return their draft) or is still working.
-      const latest = await this.campaigns.findOne({ _id: campaign._id, orgId }).lean();
-      const done = (latest?.linkedSequence as StoredLinkedStep[] | undefined)?.find(
-        (s) => s.id === step1.id,
-      )?.aiDraftedAt;
+    const nowMs = Date.now();
+    const claimed = await this.tryClaimStep1(campaign.id, orgId, step1.id, nowMs);
+    if (!claimed) {
+      const latest = await this.prisma.campaign.findFirst({ where: { id: campaign.id, orgId } });
+      const done = parseLinkedSequence(latest?.linkedSequence).find((s) => s.id === step1.id)
+        ?.aiDraftedAt;
       if (done) {
-        const fresh = await this.sessions.findOne(childFilter).lean();
+        const fresh = await this.prisma.session.findFirst({
+          where: { id: step1.sessionId, orgId, campaignId: campaign.id },
+        });
         if (fresh) return this.step1Result(actor.orgId, id, fresh, false);
       }
       throw new ConflictException('Step 1 is already being drafted. Try again in a moment.');
@@ -674,7 +674,7 @@ export class CampaignsService {
       const result = await this.ai.generateTopics(
         {
           goalPrompt: brief,
-          type: session.type,
+          type: session.type as SessionType,
           tone: session.tone ?? null,
           title: session.title,
           knowledgeCollectionIds: session.knowledgeCollectionIds?.length
@@ -685,42 +685,29 @@ export class CampaignsService {
         actor.roleId ?? null,
         { timeoutMs: STEP1_AI_TIMEOUT_MS },
       );
-      // 'heuristic' is the canned, non-AI fallback (no key, timeout, error, blocked input).
-      // It must never be saved as if AI had drafted it.
       if (result.source !== 'openai') {
         throw new Error(`AI unavailable (source=${result.source})`);
       }
       const topics = this.validateTopics(result.topics);
 
-      const saved = await this.sessions
-        .findOneAndUpdate(
-          { ...childFilter, status: 'draft' },
-          {
-            $set: {
-              topics,
-              goalPrompt: brief,
-              wizardStep: 'verify',
-              entryMode: 'goal_first',
-            },
-          },
-          { new: true },
-        )
-        .lean();
-      if (!saved) throw new Error('Step 1 session could not be updated');
-
-      await this.campaigns.updateOne(
-        { _id: campaign._id, orgId },
-        {
-          $set: {
-            'linkedSequence.$[s].aiDraftedAt': new Date(),
-            'linkedSequence.$[s].aiDraftClaimedAt': null,
-          },
+      const saved = await this.prisma.session.update({
+        where: { id: session.id },
+        data: {
+          topics: topics as unknown as Prisma.InputJsonValue,
+          goalPrompt: brief,
+          wizardStep: 'verify',
+          entryMode: 'goal_first',
+          status: 'draft',
         },
-        { arrayFilters: [{ 's.id': step1.id }] },
-      );
+      });
+
+      await this.patchLinkedSequenceStep(campaign.id, orgId, step1.id, {
+        aiDraftedAt: new Date(nowMs).toISOString(),
+        aiDraftClaimedAt: null,
+      });
       return this.step1Result(actor.orgId, id, saved, true);
     } catch (err) {
-      await this.releaseStep1Claim(campaign._id, orgId, step1.id);
+      await this.releaseStep1Claim(campaign.id, orgId, step1.id);
       this.logger.warn(
         `Step 1 draft failed for program ${id}: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -730,19 +717,55 @@ export class CampaignsService {
     }
   }
 
+  private async tryClaimStep1(
+    campaignId: string,
+    orgId: string,
+    stepId: string,
+    nowMs: number,
+  ): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      const row = await tx.campaign.findFirst({ where: { id: campaignId, orgId } });
+      if (!row) return false;
+      const steps = parseLinkedSequence(row.linkedSequence);
+      const step = steps.find((s) => s.id === stepId);
+      if (!step || !canClaimStep1Draft(step, nowMs, STEP1_CLAIM_TTL_MS)) return false;
+      const next = patchLinkedStep(steps, stepId, {
+        aiDraftClaimedAt: new Date(nowMs).toISOString(),
+      });
+      await tx.campaign.update({
+        where: { id: campaignId },
+        data: { linkedSequence: linkedSequenceJson(next) },
+      });
+      return true;
+    });
+  }
+
+  private async patchLinkedSequenceStep(
+    campaignId: string,
+    orgId: string,
+    stepId: string,
+    patch: Partial<StoredLinkedStep>,
+  ): Promise<void> {
+    const row = await this.prisma.campaign.findFirst({ where: { id: campaignId, orgId } });
+    if (!row) return;
+    const next = patchLinkedStep(parseLinkedSequence(row.linkedSequence), stepId, patch);
+    await this.prisma.campaign.update({
+      where: { id: campaignId },
+      data: { linkedSequence: linkedSequenceJson(next) },
+    });
+  }
+
   private async releaseStep1Claim(
-    campaignId: Types.ObjectId,
-    orgId: Types.ObjectId,
+    campaignId: string,
+    orgId: string,
     stepId: string,
   ): Promise<void> {
     try {
-      await this.campaigns.updateOne(
-        { _id: campaignId, orgId },
-        { $set: { 'linkedSequence.$[s].aiDraftClaimedAt': null } },
-        { arrayFilters: [{ 's.id': stepId }] },
-      );
+      await this.patchLinkedSequenceStep(campaignId, orgId, stepId, {
+        aiDraftClaimedAt: null,
+      });
     } catch (err) {
-      this.logger.error(`Failed to release Step 1 claim for ${String(campaignId)}: ${String(err)}`);
+      this.logger.error(`Failed to release Step 1 claim for ${campaignId}: ${String(err)}`);
     }
   }
 
@@ -763,23 +786,20 @@ export class CampaignsService {
   private async step1Result(
     orgId: string,
     campaignId: string,
-    session: Record<string, unknown>,
+    session: Parameters<typeof sessionToFeedbackSession>[0],
     generated: boolean,
   ): Promise<GenerateStep1Result> {
     return {
       generated,
-      session: this.sessionToDto(session),
+      session: sessionToFeedbackSession(session),
       campaign: await this.getOne(orgId, campaignId),
     };
   }
 
   async recomputeRollup(orgId: string, campaignId: string): Promise<void> {
-    const sessions = await this.sessions
-      .find({
-        orgId: new Types.ObjectId(orgId),
-        campaignId: new Types.ObjectId(campaignId),
-      })
-      .lean();
+    const sessions = await this.prisma.session.findMany({
+      where: { orgId, campaignId },
+    });
 
     const sessionsTotal = sessions.length;
     const sessionsCompleted = sessions.filter((s) => s.status === 'completed').length;
@@ -789,118 +809,91 @@ export class CampaignsService {
     let health: HealthStatus = 'no_schedule';
     if (sessionsTotal === 0) health = 'no_schedule';
     else if (sessionsCompleted === sessionsTotal) health = 'done';
-    else if (sessions.some((s) => s.progress?.health === 'behind')) health = 'behind';
-    else if (sessions.some((s) => s.status === 'ongoing' || s.status === 'scheduled')) {
+    else if (
+      sessions.some((s) => {
+        const p = s.progress as { health?: string } | null;
+        return p?.health === 'behind';
+      })
+    ) {
+      health = 'behind';
+    } else if (sessions.some((s) => s.status === 'ongoing' || s.status === 'scheduled')) {
       health = 'on_track';
     }
 
-    await this.campaigns.updateOne(
-      { _id: campaignId, orgId: new Types.ObjectId(orgId) },
-      { $set: { sessionsTotal, sessionsCompleted, percent, health } },
-    );
+    await this.prisma.campaign.updateMany({
+      where: { id: campaignId, orgId },
+      data: { sessionsTotal, sessionsCompleted, percent, health },
+    });
   }
 
-  private toDto(d: Record<string, unknown>, nowMs: number = Date.now()): CampaignDto {
-    const createdAt =
-      d.createdAt instanceof Date ? d.createdAt.toISOString() : new Date().toISOString();
-    const updatedAt = d.updatedAt instanceof Date ? d.updatedAt.toISOString() : createdAt;
+  private toDto(
+    d: {
+      id: string;
+      orgId: string;
+      title: string;
+      type: string;
+      objective: string | null;
+      background: string | null;
+      targetAudience: string | null;
+      intendedDecision: string | null;
+      status: string;
+      startAt: Date | null;
+      endAt: Date | null;
+      createdBy: string;
+      createdByName: string;
+      cadence: string | null;
+      recurrenceEndAt: Date | null;
+      recurringMode: string | null;
+      masterPrompt: string | null;
+      linkedSequence: unknown;
+      sessionTemplateId: string | null;
+      sessionsCompleted: number;
+      sessionsTotal: number;
+      percent: number;
+      health: string;
+      createdAt: Date;
+      updatedAt: Date;
+    },
+    nowMs: number = Date.now(),
+  ): CampaignDto {
+    const steps = parseLinkedSequence(d.linkedSequence);
     return {
-      id: String(d._id),
-      orgId: String(d.orgId),
-      title: String(d.title),
+      id: d.id,
+      orgId: d.orgId,
+      title: d.title,
       type: d.type as CampaignDto['type'],
-      objective: (d.objective as string | null) ?? null,
-      background: (d.background as string | null) ?? null,
-      targetAudience: (d.targetAudience as string | null) ?? null,
-      intendedDecision: (d.intendedDecision as string | null) ?? null,
-      // Effective status: a stale stored "scheduled" never shows once the start time has passed.
+      objective: d.objective,
+      background: d.background,
+      targetAudience: d.targetAudience,
+      intendedDecision: d.intendedDecision,
       status: resolveCampaignStatus(
         d.status as CampaignDto['status'],
-        d.startAt as Date | null,
-        d.endAt as Date | null,
+        d.startAt,
+        d.endAt,
         nowMs,
       ),
-      startAt: d.startAt instanceof Date ? d.startAt.toISOString() : null,
-      endAt: d.endAt instanceof Date ? d.endAt.toISOString() : null,
-      createdBy: String(d.createdBy),
-      createdByName: String(d.createdByName ?? ''),
-      cadence: (d.cadence as string | null) ?? null,
-      recurrenceEndAt: d.recurrenceEndAt instanceof Date ? d.recurrenceEndAt.toISOString() : null,
+      startAt: d.startAt?.toISOString() ?? null,
+      endAt: d.endAt?.toISOString() ?? null,
+      createdBy: d.createdBy,
+      createdByName: d.createdByName,
+      cadence: d.cadence,
+      recurrenceEndAt: d.recurrenceEndAt?.toISOString() ?? null,
       recurringMode: (d.recurringMode as CampaignDto['recurringMode']) ?? null,
-      masterPrompt: (d.masterPrompt as string | null) ?? null,
-      linkedSequence: Array.isArray(d.linkedSequence)
-        ? (d.linkedSequence as Array<Record<string, unknown>>).map((s) => ({
-            id: String(s.id),
-            title: String(s.title),
-            order: Number(s.order ?? 0),
-            sessionId: s.sessionId ? (s.sessionId as Types.ObjectId).toString() : null,
-            aiDraftedAt: s.aiDraftedAt instanceof Date ? s.aiDraftedAt.toISOString() : null,
-          }))
-        : [],
-      sessionTemplateId: d.sessionTemplateId ? String(d.sessionTemplateId) : null,
-      sessionsCompleted: Number(d.sessionsCompleted ?? 0),
-      sessionsTotal: Number(d.sessionsTotal ?? 0),
-      percent: Number(d.percent ?? 0),
+      masterPrompt: d.masterPrompt,
+      linkedSequence: steps.map((s) => ({
+        id: s.id,
+        title: s.title,
+        order: s.order,
+        sessionId: s.sessionId,
+        aiDraftedAt: stepDraftedAtIso(s.aiDraftedAt),
+      })),
+      sessionTemplateId: d.sessionTemplateId,
+      sessionsCompleted: d.sessionsCompleted,
+      sessionsTotal: d.sessionsTotal,
+      percent: d.percent,
       health: (d.health as HealthStatus) ?? 'no_schedule',
-      createdAt,
-      updatedAt,
-    };
-  }
-
-  private sessionToDto(d: Record<string, unknown>): FeedbackSession {
-    const progress = (d.progress as FeedbackSession['progress']) ?? {
-      invited: 0,
-      completed: 0,
-      percent: 0,
-      health: 'no_schedule' as const,
-    };
-    const createdAt =
-      d.createdAt instanceof Date ? d.createdAt.toISOString() : new Date().toISOString();
-    const updatedAt = d.updatedAt instanceof Date ? d.updatedAt.toISOString() : createdAt;
-    return {
-      id: String(d._id),
-      orgId: String(d.orgId),
-      title: String(d.title),
-      type: d.type as FeedbackSession['type'],
-      status: d.status as FeedbackSession['status'],
-      startAt: d.startAt instanceof Date ? d.startAt.toISOString() : null,
-      endAt: d.endAt instanceof Date ? d.endAt.toISOString() : null,
-      createdBy: String(d.createdBy),
-      createdByName: String(d.createdByName ?? ''),
-      campaignId: d.campaignId ? String(d.campaignId) : null,
-      progress,
-      favorite: Boolean(d.favorite),
-      participantCount: progress.invited,
-      topics: Array.isArray(d.topics) ? (d.topics as FeedbackSession['topics']) : [],
-      goalPrompt: (d.goalPrompt as string | null) ?? null,
-      wizardStep: (d.wizardStep as FeedbackSession['wizardStep']) ?? 'choose_type',
-      entryMode: (d.entryMode as FeedbackSession['entryMode']) ?? 'blank',
-      tone: (d.tone as string | null) ?? null,
-      reportTemplateId: (d.reportTemplateId as string | null) ?? null,
-      participantIds: Array.isArray(d.participantIds)
-        ? (d.participantIds as string[])
-        : [],
-      assignedUserIds: Array.isArray(d.assignedUserIds)
-        ? (d.assignedUserIds as string[])
-        : [],
-      participantTitle: (d.participantTitle as string | null) ?? null,
-      participantDescription: (d.participantDescription as string | null) ?? null,
-      welcomeMessage: (d.welcomeMessage as string | null) ?? null,
-      anonymous: Boolean(d.anonymous),
-      invitation: {
-        subject: String((d.invitation as { subject?: string } | undefined)?.subject ?? ''),
-        header: String((d.invitation as { header?: string } | undefined)?.header ?? ''),
-        body: String((d.invitation as { body?: string } | undefined)?.body ?? ''),
-      },
-      engagementMetrics: Array.isArray(d.engagementMetrics)
-        ? (d.engagementMetrics as string[])
-        : [],
-      knowledgeCollectionIds: Array.isArray(d.knowledgeCollectionIds)
-        ? (d.knowledgeCollectionIds as string[])
-        : [],
-      blockedTopics: Array.isArray(d.blockedTopics) ? (d.blockedTopics as string[]) : [],
-      createdAt,
-      updatedAt,
+      createdAt: d.createdAt.toISOString(),
+      updatedAt: d.updatedAt.toISOString(),
     };
   }
 }

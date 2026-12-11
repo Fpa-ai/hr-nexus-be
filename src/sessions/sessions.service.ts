@@ -4,8 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InjectModel } from '@nestjs/mongoose';
-import { FilterQuery, Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import {
   sessionFilterToQuery,
   sessionJoinPath,
@@ -22,11 +21,9 @@ import {
   type WizardStep,
 } from '@pulsefeedback/shared';
 import { normalizeBlockedTopics } from '../ai/topic-guardrail';
-import { Session, SessionDocument } from '../schemas/session.schema';
-import {
-  KnowledgeCollectionDocument,
-  KnowledgeCollectionEntity,
-} from '../schemas/knowledge-collection.schema';
+import { isDbId } from '../prisma/id.util';
+import { PrismaService } from '../prisma/prisma.service';
+import { sessionToFeedbackSession } from '../prisma/session-map.util';
 import { ContactsService } from '../contacts/contacts.service';
 import {
   TemplatesService,
@@ -52,40 +49,34 @@ export type Actor = {
 @Injectable()
 export class SessionsService {
   constructor(
-    @InjectModel(Session.name)
-    private readonly sessions: Model<SessionDocument>,
+    private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly contactsService: ContactsService,
     private readonly templatesService: TemplatesService,
-    @InjectModel(KnowledgeCollectionEntity.name)
-    private readonly kbCollections: Model<KnowledgeCollectionDocument>,
   ) {}
 
   async list(input: ListSessionsInput): Promise<SessionListResponse> {
     const limit = Math.min(input.limit ?? 50, 100);
-    const mongoFilter: FilterQuery<SessionDocument> = {
-      orgId: new Types.ObjectId(input.orgId),
-    };
+    const where: Prisma.SessionWhereInput = { orgId: input.orgId };
 
-    if (input.type) mongoFilter.type = input.type;
+    if (input.type) where.type = input.type;
 
     if (input.filter) {
       const mapped = sessionFilterToQuery(input.filter);
-      if (mapped.status) mongoFilter.status = mapped.status;
-      if (mapped.favorite !== undefined) mongoFilter.favorite = mapped.favorite;
+      if (mapped.status) where.status = mapped.status;
+      if (mapped.favorite !== undefined) where.favorite = mapped.favorite;
     }
 
     if (input.search?.trim()) {
-      mongoFilter.title = { $regex: input.search.trim(), $options: 'i' };
+      where.title = { contains: input.search.trim(), mode: 'insensitive' };
     }
 
-    const sort = this.resolveSort(input.sortBy);
-    const docs = await this.sessions
-      .find(mongoFilter)
-      .sort(sort)
-      .limit(limit)
-      .lean();
-    const items = docs.map((d) => this.toDto(d));
+    const docs = await this.prisma.session.findMany({
+      where,
+      orderBy: this.resolveSort(input.sortBy),
+      take: limit,
+    });
+    const items = docs.map((d) => sessionToFeedbackSession(d));
 
     return {
       items,
@@ -97,72 +88,42 @@ export class SessionsService {
   }
 
   async getOne(orgId: string, id: string): Promise<FeedbackSession> {
-    const doc = await this.sessions
-      .findOne({ _id: id, orgId: new Types.ObjectId(orgId) })
-      .lean();
+    const doc = await this.prisma.session.findFirst({ where: { id, orgId } });
     if (!doc) throw new NotFoundException('Session not found');
-    return this.toDto(doc);
+    return sessionToFeedbackSession(doc);
   }
 
-  async createDraft(
-    actor: Actor,
-    dto: CreateDraftDto,
-  ): Promise<FeedbackSession> {
+  async createDraft(actor: Actor, dto: CreateDraftDto): Promise<FeedbackSession> {
     const entryMode: CreateEntryMode = dto.entryMode ?? 'blank';
     const wizardStep: WizardStep =
       dto.wizardStep ??
       (entryMode === 'quick_create' ? 'schedule' : 'choose_type');
 
-    const doc = await this.sessions.create({
-      orgId: new Types.ObjectId(actor.orgId),
-      title: dto.title?.trim() || 'Untitled session',
-      type: dto.type ?? 'one_on_one',
-      status: 'draft',
-      startAt: null,
-      endAt: null,
-      createdBy: new Types.ObjectId(actor.userId),
-      createdByName: actor.name,
-      campaignId: null,
-      progress: { invited: 0, completed: 0, percent: 0, health: 'no_schedule' },
-      favorite: false,
-      topics: [],
-      goalPrompt: dto.goalPrompt ?? null,
-      wizardStep,
-      entryMode,
-      tone: null,
-      reportTemplateId: null,
-      participantIds: [],
-      assignedUserIds: [],
-      participantTitle: null,
-      participantDescription: null,
-      welcomeMessage: null,
-      anonymous: false,
-      invitation: { subject: '', header: '', body: '' },
-      engagementMetrics: [],
-      knowledgeCollectionIds: [],
-      blockedTopics: [],
+    const doc = await this.prisma.session.create({
+      data: {
+        orgId: actor.orgId,
+        title: dto.title?.trim() || 'Untitled session',
+        type: dto.type ?? 'one_on_one',
+        status: 'draft',
+        createdBy: actor.userId,
+        createdByName: actor.name,
+        goalPrompt: dto.goalPrompt ?? null,
+        wizardStep,
+        entryMode,
+      },
     });
 
-    return this.toDto(doc.toObject() as unknown as Record<string, unknown>);
+    return sessionToFeedbackSession(doc);
   }
 
-  /**
-   * Keeps only the ids that are Knowledge Base collections of THIS org (deduped, order preserved).
-   * Foreign-org, deleted and malformed ids are dropped, so a draft can never persist a scope
-   * pointing at another org's collection. Archived collections are kept: archiving never removes
-   * a collection's sources. An empty result means unscoped.
-   */
   private async ownedCollectionIds(orgId: string, ids: string[]): Promise<string[]> {
-    const unique = [...new Set(ids)].filter((id) => Types.ObjectId.isValid(id));
+    const unique = [...new Set(ids)].filter((id) => isDbId(id));
     if (!unique.length) return [];
-    const owned = await this.kbCollections
-      .find({
-        _id: { $in: unique.map((id) => new Types.ObjectId(id)) },
-        orgId: new Types.ObjectId(orgId),
-      })
-      .select('_id')
-      .lean();
-    const ownedSet = new Set(owned.map((d) => String(d._id)));
+    const owned = await this.prisma.knowledgeCollection.findMany({
+      where: { orgId, id: { in: unique } },
+      select: { id: true },
+    });
+    const ownedSet = new Set(owned.map((d) => d.id));
     return unique.filter((id) => ownedSet.has(id));
   }
 
@@ -171,89 +132,79 @@ export class SessionsService {
     id: string,
     dto: UpdateDraftDto,
   ): Promise<FeedbackSession> {
-    const updates: Record<string, unknown> = {};
-    if (dto.title !== undefined)
-      updates.title = dto.title.trim() || 'Untitled session';
-    if (dto.type !== undefined) updates.type = dto.type;
-    if (dto.goalPrompt !== undefined) updates.goalPrompt = dto.goalPrompt;
-    if (dto.tone !== undefined) updates.tone = dto.tone;
-    if (dto.topics !== undefined) updates.topics = dto.topics;
-    if (dto.wizardStep !== undefined) updates.wizardStep = dto.wizardStep;
+    const existing = await this.prisma.session.findFirst({ where: { id, orgId } });
+    if (!existing) throw new NotFoundException('Session not found');
+
+    const data: Prisma.SessionUpdateInput = {};
+
+    if (dto.title !== undefined) data.title = dto.title.trim() || 'Untitled session';
+    if (dto.type !== undefined) data.type = dto.type;
+    if (dto.goalPrompt !== undefined) data.goalPrompt = dto.goalPrompt;
+    if (dto.tone !== undefined) data.tone = dto.tone;
+    if (dto.topics !== undefined) data.topics = dto.topics as unknown as Prisma.InputJsonValue;
+    if (dto.wizardStep !== undefined) data.wizardStep = dto.wizardStep;
     if (dto.participantIds !== undefined) {
-      updates.participantIds = dto.participantIds;
-      updates['progress.invited'] = dto.participantIds.length;
+      data.participantIds = dto.participantIds;
+      const progress = (existing.progress as Record<string, unknown>) ?? {};
+      data.progress = {
+        ...progress,
+        invited: dto.participantIds.length,
+      } as Prisma.InputJsonValue;
     }
     if (dto.reportTemplateId !== undefined) {
-      // A chosen report template must exist for this org and suit the session type;
-      // null means the step was skipped.
       if (dto.reportTemplateId !== null) {
-        const type = dto.type ?? (await this.getOne(orgId, id)).type;
-        await this.assertReportTemplate(orgId, dto.reportTemplateId, type);
+        const type = dto.type ?? existing.type;
+        await this.assertReportTemplate(orgId, dto.reportTemplateId, type as SessionType);
       }
-      updates.reportTemplateId = dto.reportTemplateId;
-    } else if (dto.type !== undefined) {
-      // e.g. a survey-only Scorecard no longer applies once the session becomes a 1:1.
-      const saved = await this.sessions
-        .findOne({ _id: id, orgId: new Types.ObjectId(orgId) })
-        .lean();
-      if (saved?.reportTemplateId) {
-        const template = await this.templatesService.findReportTemplate(
-          orgId,
-          saved.reportTemplateId,
-        );
-        if (!template?.sessionTypes.includes(dto.type)) {
-          updates.reportTemplateId = null;
-        }
+      data.reportTemplateId = dto.reportTemplateId;
+    } else if (dto.type !== undefined && existing.reportTemplateId) {
+      const template = await this.templatesService.findReportTemplate(
+        orgId,
+        existing.reportTemplateId,
+      );
+      if (!template?.sessionTypes.includes(dto.type)) {
+        data.reportTemplateId = null;
       }
     }
-    if (dto.startAt !== undefined)
-      updates.startAt = dto.startAt ? new Date(dto.startAt) : null;
-    if (dto.endAt !== undefined)
-      updates.endAt = dto.endAt ? new Date(dto.endAt) : null;
-    if (dto.status !== undefined) updates.status = dto.status;
-    if (dto.participantTitle !== undefined) updates.participantTitle = dto.participantTitle;
+    if (dto.startAt !== undefined) data.startAt = dto.startAt ? new Date(dto.startAt) : null;
+    if (dto.endAt !== undefined) data.endAt = dto.endAt ? new Date(dto.endAt) : null;
+    if (dto.status !== undefined) data.status = dto.status;
+    if (dto.participantTitle !== undefined) data.participantTitle = dto.participantTitle;
     if (dto.participantDescription !== undefined) {
-      updates.participantDescription = dto.participantDescription;
+      data.participantDescription = dto.participantDescription;
     }
-    if (dto.welcomeMessage !== undefined) updates.welcomeMessage = dto.welcomeMessage;
-    if (dto.anonymous !== undefined) updates.anonymous = dto.anonymous;
-    if (dto.engagementMetrics !== undefined) updates.engagementMetrics = dto.engagementMetrics;
+    if (dto.welcomeMessage !== undefined) data.welcomeMessage = dto.welcomeMessage;
+    if (dto.anonymous !== undefined) data.anonymous = dto.anonymous;
+    if (dto.engagementMetrics !== undefined) data.engagementMetrics = dto.engagementMetrics;
     if (dto.knowledgeCollectionIds !== undefined) {
-      updates.knowledgeCollectionIds = await this.ownedCollectionIds(
+      data.knowledgeCollectionIds = await this.ownedCollectionIds(
         orgId,
         dto.knowledgeCollectionIds,
       );
     }
     if (dto.blockedTopics !== undefined) {
-      updates.blockedTopics = normalizeBlockedTopics(dto.blockedTopics);
+      data.blockedTopics = normalizeBlockedTopics(dto.blockedTopics);
     }
     if (dto.invitation !== undefined) {
-      if (dto.invitation.subject !== undefined) updates['invitation.subject'] = dto.invitation.subject;
-      if (dto.invitation.header !== undefined) updates['invitation.header'] = dto.invitation.header;
-      if (dto.invitation.body !== undefined) updates['invitation.body'] = dto.invitation.body;
+      const inv = (existing.invitation as Record<string, string>) ?? {};
+      data.invitation = {
+        subject: dto.invitation.subject ?? inv.subject ?? '',
+        header: dto.invitation.header ?? inv.header ?? '',
+        body: dto.invitation.body ?? inv.body ?? '',
+      };
     }
 
-    // A template only fits one session type, so changing the type drops the link.
-    if (dto.type !== undefined) {
-      await this.sessions.updateOne(
-        { _id: id, orgId: new Types.ObjectId(orgId), type: { $ne: dto.type } },
-        { $set: { sessionTemplateId: null } },
-      );
+    if (dto.type !== undefined && dto.type !== existing.type) {
+      data.sessionTemplateId = null;
     }
 
-    const doc = await this.sessions
-      .findOneAndUpdate(
-        { _id: id, orgId: new Types.ObjectId(orgId) },
-        { $set: updates },
-        { new: true },
-      )
-      .lean();
-
-    if (!doc) throw new NotFoundException('Session not found');
-    return this.toDto(doc);
+    const doc = await this.prisma.session.update({
+      where: { id },
+      data,
+    });
+    return sessionToFeedbackSession(doc);
   }
 
-  /** Throws 400 unless `reportTemplateId` is usable by this org for a `type` session. */
   private async assertReportTemplate(
     orgId: string,
     reportTemplateId: string,
@@ -272,28 +223,12 @@ export class SessionsService {
     return template;
   }
 
-  /**
-   * The report template saved on a session in Wizard S5, for report generation; null when
-   * the step was skipped or the template no longer exists.
-   */
-  async getReportTemplate(
-    orgId: string,
-    id: string,
-  ): Promise<ReportTemplate | null> {
+  async getReportTemplate(orgId: string, id: string): Promise<ReportTemplate | null> {
     const session = await this.getOne(orgId, id);
     if (!session.reportTemplateId) return null;
-    return this.templatesService.findReportTemplate(
-      orgId,
-      session.reportTemplateId,
-    );
+    return this.templatesService.findReportTemplate(orgId, session.reportTemplateId);
   }
 
-  /**
-   * Describe Session (S2): fills a draft from a session template — title, goal, tone and
-   * topics (survey questions keep their response type and options). The template must be
-   * one the actor can see (system, their org's, or their own private one), published,
-   * and for the same session type as the draft.
-   */
   async applyTemplate(
     actor: TemplateActor,
     id: string,
@@ -305,11 +240,7 @@ export class SessionsService {
         'Templates can only be applied while the session is a draft',
       );
     }
-    // Org-scoped: another org's template is "not found", never applied.
-    const template = await this.templatesService.getSessionTemplate(
-      actor,
-      templateId,
-    );
+    const template = await this.templatesService.getSessionTemplate(actor, templateId);
     if ((template.status ?? 'published') !== 'published') {
       throw new BadRequestException(
         'Only published templates can be used for a session',
@@ -322,30 +253,25 @@ export class SessionsService {
       );
     }
 
-    const doc = await this.sessions
-      .findOneAndUpdate(
-        { _id: id, orgId: new Types.ObjectId(actor.orgId), status: 'draft' },
-        {
-          $set: {
-            title: template.name.trim() || session.title,
-            goalPrompt:
-              template.goalPrompt?.trim() || template.description.trim() || null,
-            ...(template.tone ? { tone: template.tone } : {}),
-            topics: template.topics.map((t, i) => ({
-              id: t.id,
-              title: t.title,
-              order: i + 1,
-              ...(t.responseType ? { responseType: t.responseType } : {}),
-              ...(t.options?.length ? { options: [...t.options] } : {}),
-            })),
-            sessionTemplateId: new Types.ObjectId(template.id),
-          },
-        },
-        { new: true },
-      )
-      .lean();
-    if (!doc) throw new NotFoundException('Session not found');
-    return this.toDto(doc);
+    const doc = await this.prisma.session.updateMany({
+      where: { id, orgId: actor.orgId, status: 'draft' },
+      data: {
+        title: template.name.trim() || session.title,
+        goalPrompt:
+          template.goalPrompt?.trim() || template.description.trim() || null,
+        ...(template.tone ? { tone: template.tone } : {}),
+        topics: template.topics.map((t, i) => ({
+          id: t.id,
+          title: t.title,
+          order: i + 1,
+          ...(t.responseType ? { responseType: t.responseType } : {}),
+          ...(t.options?.length ? { options: [...t.options] } : {}),
+        })) as unknown as Prisma.InputJsonValue,
+        sessionTemplateId: template.id,
+      },
+    });
+    if (doc.count === 0) throw new NotFoundException('Session not found');
+    return this.getOne(actor.orgId, id);
   }
 
   async launch(
@@ -374,8 +300,7 @@ export class SessionsService {
       throw new BadRequestException('End must be after start');
     }
 
-    // Future start → scheduled; now/past → ongoing (BullMQ start jobs come later).
-    const status = startMs > Date.now() ? 'scheduled' : 'ongoing';
+    const status: SessionStatus = startMs > Date.now() ? 'scheduled' : 'ongoing';
 
     const session = await this.updateDraft(orgId, id, {
       startAt,
@@ -384,12 +309,6 @@ export class SessionsService {
       wizardStep: 'schedule',
     });
 
-    // Resolve selected Contacts to their User accounts for employee-assignment matching.
-    // participantIds stays Contact ids (S4 draft/resume depends on that); assignedUserIds
-    // is the separate, resolved field responses/assignments key on. findByIds is org-scoped
-    // and fills userId from the stored link or a same-org email match. Contacts with no
-    // User account (userId === null) are skipped for now — account creation/invitation is
-    // a future task, not handled here.
     const contacts = await this.contactsService.findByIds(
       orgId,
       existing.participantIds,
@@ -403,12 +322,16 @@ export class SessionsService {
       ),
     ];
 
-    await this.sessions.updateOne(
-      { _id: id, orgId: new Types.ObjectId(orgId) },
-      { $set: { assignedUserIds, 'progress.invited': assignedUserIds.length } },
-    );
+    const progress = { ...session.progress, invited: assignedUserIds.length };
+    await this.prisma.session.update({
+      where: { id },
+      data: {
+        assignedUserIds,
+        progress: progress as Prisma.InputJsonValue,
+      },
+    });
     session.assignedUserIds = assignedUserIds;
-    session.progress = { ...session.progress, invited: assignedUserIds.length };
+    session.progress = progress;
     session.participantCount = assignedUserIds.length;
 
     const joinPath = sessionJoinPath(session);
@@ -423,30 +346,23 @@ export class SessionsService {
     };
   }
 
-  /**
-   * If a scheduled session's startAt has passed, flip to ongoing.
-   * Stand-in for BullMQ *-start until schedulers land.
-   */
   async softActivateIfDue(id: string): Promise<FeedbackSession | null> {
-    const doc = await this.sessions.findById(id);
+    const doc = await this.prisma.session.findUnique({ where: { id } });
     if (!doc) return null;
     if (doc.status !== 'scheduled') {
-      return this.toDto(doc.toObject() as unknown as Record<string, unknown>);
+      return sessionToFeedbackSession(doc);
     }
-    // Tolerate both Date instances and ISO strings; an unparseable value never activates.
     const start = doc.startAt ? new Date(doc.startAt) : null;
     if (start && !Number.isNaN(start.getTime()) && start.getTime() <= Date.now()) {
-      doc.status = 'ongoing';
-      await doc.save();
+      const updated = await this.prisma.session.update({
+        where: { id },
+        data: { status: 'ongoing' },
+      });
+      return sessionToFeedbackSession(updated);
     }
-    return this.toDto(doc.toObject() as unknown as Record<string, unknown>);
+    return sessionToFeedbackSession(doc);
   }
 
-  /**
-   * Whether a User (employee) is assigned to a session. `assignedUserIds` (User ids resolved at
-   * launch) is authoritative. `participantIds` holds Contact ids for real sessions, so it only
-   * matches here for legacy/seeded sessions that stored User ids in it.
-   */
   isUserAssigned(
     session: Pick<FeedbackSession, 'assignedUserIds' | 'participantIds'>,
     userId: string,
@@ -461,11 +377,6 @@ export class SessionsService {
     return this.notAcceptingReason(session) === null;
   }
 
-  /**
-   * Why a session can't take responses right now, or null when it can. Only `ongoing` sessions
-   * inside their window accept responses (a due `scheduled` session must be soft-activated first
-   * via softActivateIfDue). The message is safe to show to the caller.
-   */
   notAcceptingReason(
     session: Pick<FeedbackSession, 'status' | 'startAt' | 'endAt'>,
   ): string | null {
@@ -477,7 +388,6 @@ export class SessionsService {
       case 'ongoing':
         break;
       default:
-        // completed, archived, or any future terminal status
         return 'Session is closed and no longer accepting responses';
     }
     const now = Date.now();
@@ -512,83 +422,18 @@ export class SessionsService {
     };
   }
 
-  private resolveSort(sortBy?: SessionSortBy): Record<string, 1 | -1> {
+  private resolveSort(sortBy?: SessionSortBy): Prisma.SessionOrderByWithRelationInput {
     switch (sortBy) {
       case 'startAt':
-        return { startAt: 1 };
+        return { startAt: 'asc' };
       case 'title':
-        return { title: 1 };
+        return { title: 'asc' };
       case 'updatedAt':
-        return { updatedAt: -1 };
+        return { updatedAt: 'desc' };
       case 'endAt':
       case 'custom':
       default:
-        return { endAt: 1 };
+        return { endAt: 'asc' };
     }
-  }
-
-  private toDto(d: Record<string, unknown>): FeedbackSession {
-    const progress = (d.progress as FeedbackSession['progress']) ?? {
-      invited: 0,
-      completed: 0,
-      percent: 0,
-      health: 'no_schedule' as const,
-    };
-    const createdAt =
-      d.createdAt instanceof Date
-        ? d.createdAt.toISOString()
-        : new Date().toISOString();
-    const updatedAt =
-      d.updatedAt instanceof Date ? d.updatedAt.toISOString() : createdAt;
-
-    return {
-      id: String(d._id),
-      orgId: String(d.orgId),
-      title: String(d.title),
-      type: d.type as FeedbackSession['type'],
-      status: d.status as FeedbackSession['status'],
-      startAt: d.startAt instanceof Date ? d.startAt.toISOString() : null,
-      endAt: d.endAt instanceof Date ? d.endAt.toISOString() : null,
-      createdBy: String(d.createdBy),
-      createdByName: String(d.createdByName ?? ''),
-      campaignId: d.campaignId ? String(d.campaignId) : null,
-      progress,
-      favorite: Boolean(d.favorite),
-      participantCount: progress.invited,
-      topics: Array.isArray(d.topics)
-        ? (d.topics as FeedbackSession['topics'])
-        : [],
-      goalPrompt: (d.goalPrompt as string | null) ?? null,
-      wizardStep:
-        (d.wizardStep as FeedbackSession['wizardStep']) ?? 'choose_type',
-      entryMode: (d.entryMode as FeedbackSession['entryMode']) ?? 'blank',
-      tone: (d.tone as string | null) ?? null,
-      reportTemplateId: (d.reportTemplateId as string | null) ?? null,
-      participantIds: Array.isArray(d.participantIds)
-        ? (d.participantIds as string[])
-        : [],
-      assignedUserIds: Array.isArray(d.assignedUserIds)
-        ? (d.assignedUserIds as string[])
-        : [],
-      participantTitle: (d.participantTitle as string | null) ?? null,
-      participantDescription: (d.participantDescription as string | null) ?? null,
-      welcomeMessage: (d.welcomeMessage as string | null) ?? null,
-      anonymous: Boolean(d.anonymous),
-      invitation: {
-        subject: String((d.invitation as { subject?: string } | undefined)?.subject ?? ''),
-        header: String((d.invitation as { header?: string } | undefined)?.header ?? ''),
-        body: String((d.invitation as { body?: string } | undefined)?.body ?? ''),
-      },
-      engagementMetrics: Array.isArray(d.engagementMetrics)
-        ? (d.engagementMetrics as string[])
-        : [],
-      knowledgeCollectionIds: Array.isArray(d.knowledgeCollectionIds)
-        ? (d.knowledgeCollectionIds as string[])
-        : [],
-      blockedTopics: normalizeBlockedTopics(d.blockedTopics),
-      sessionTemplateId: d.sessionTemplateId ? String(d.sessionTemplateId) : null,
-      createdAt,
-      updatedAt,
-    };
   }
 }

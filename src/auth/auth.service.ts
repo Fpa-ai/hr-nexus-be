@@ -1,17 +1,15 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
 import * as bcrypt from 'bcryptjs';
 import type { PermissionKey } from '@pulsefeedback/shared';
-import { User, UserDocument } from '../schemas/user.schema';
-import { Role, RoleDocument } from '../schemas/role.schema';
+import { PrismaService } from '../prisma/prisma.service';
+import { roleForPermissions } from '../prisma/role-permissions.util';
 import { LoginDto } from './dto/login.dto';
 import { effectivePermissions } from './effective-permissions';
 
 function roleKindOf(
-  role: { kind?: string } | null,
+  role: { kind?: string | null } | null,
 ): 'owner' | 'custom' | 'system' {
   return role?.kind === 'owner'
     ? 'owner'
@@ -30,14 +28,15 @@ type TokenPayload = {
 @Injectable()
 export class AuthService {
   constructor(
-    @InjectModel(User.name) private readonly users: Model<UserDocument>,
-    @InjectModel(Role.name) private readonly roles: Model<RoleDocument>,
+    private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
   ) {}
 
   async login(dto: LoginDto) {
-    const user = await this.users.findOne({ email: dto.email.toLowerCase() });
+    const user = await this.prisma.user.findUnique({
+      where: { email: dto.email.toLowerCase() },
+    });
     if (!user) {
       throw new UnauthorizedException('Invalid credentials');
     }
@@ -47,12 +46,12 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    const role = await this.roles.findById(user.roleId);
-    const permissions = effectivePermissions(role);
+    const role = await this.prisma.role.findUnique({ where: { id: user.roleId } });
+    const permissions = effectivePermissions(role ? roleForPermissions(role) : null);
     const payload: TokenPayload = {
       sub: user.id,
-      orgId: user.orgId.toString(),
-      roleId: user.roleId.toString(),
+      orgId: user.orgId,
+      roleId: user.roleId,
       permissions,
     };
 
@@ -61,10 +60,10 @@ export class AuthService {
       refreshToken: await this.signRefresh(payload),
       user: {
         id: user.id,
-        orgId: user.orgId.toString(),
+        orgId: user.orgId,
         email: user.email,
         name: user.name,
-        roleId: user.roleId.toString(),
+        roleId: user.roleId,
         roleName: role?.name ?? null,
         roleKind: roleKindOf(role),
         locale: user.locale,
@@ -83,17 +82,17 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const user = await this.users.findById(payload.sub);
+    const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
     if (!user) {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const role = await this.roles.findById(user.roleId);
-    const permissions = effectivePermissions(role);
+    const role = await this.prisma.role.findUnique({ where: { id: user.roleId } });
+    const permissions = effectivePermissions(role ? roleForPermissions(role) : null);
     const next: TokenPayload = {
       sub: user.id,
-      orgId: user.orgId.toString(),
-      roleId: user.roleId.toString(),
+      orgId: user.orgId,
+      roleId: user.roleId,
       permissions,
     };
 
@@ -104,30 +103,27 @@ export class AuthService {
   }
 
   async me(userId: string) {
-    const user = await this.users.findById(userId);
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) {
       throw new UnauthorizedException();
     }
-    const role = await this.roles.findById(user.roleId);
+    const role = await this.prisma.role.findUnique({ where: { id: user.roleId } });
     return {
       id: user.id,
-      orgId: user.orgId.toString(),
+      orgId: user.orgId,
       email: user.email,
       name: user.name,
-      roleId: user.roleId.toString(),
+      roleId: user.roleId,
       roleName: role?.name ?? null,
       roleKind: roleKindOf(role),
       locale: user.locale,
-      permissions: effectivePermissions(role),
+      permissions: effectivePermissions(role ? roleForPermissions(role) : null),
     };
   }
 
   private signAccess(payload: TokenPayload) {
     return this.jwt.signAsync(payload, {
-      secret: this.config.get<string>(
-        'JWT_ACCESS_SECRET',
-        'dev-access-secret-change-me',
-      ),
+      secret: this.accessSecret(),
       expiresIn: '8h',
     });
   }
@@ -135,8 +131,15 @@ export class AuthService {
   private signRefresh(payload: TokenPayload) {
     return this.jwt.signAsync(payload, {
       secret: this.refreshSecret(),
-      expiresIn: '7d',
+      expiresIn: '30d',
     });
+  }
+
+  private accessSecret() {
+    return this.config.get<string>(
+      'JWT_ACCESS_SECRET',
+      'dev-access-secret-change-me',
+    );
   }
 
   private refreshSecret() {

@@ -2,7 +2,7 @@
 # Dashboard: https://dashboard.render.com/blueprints
 #
 # Required env (set in Render dashboard / CLI; do not commit secrets):
-#   MONGODB_URI, JWT_ACCESS_SECRET, JWT_REFRESH_SECRET
+#   DATABASE_URL, JWT_ACCESS_SECRET, JWT_REFRESH_SECRET
 # Optional: OPENAI_API_KEY, OPENAI_MODEL
 # CORS_ORIGINS / EMPLOYEE_APP_URL should match the Vercel production URLs.
 
@@ -23,7 +23,7 @@ services:
           name: hr-nexus-ai-redis
           type: keyvalue
           property: connectionString
-      - key: MONGODB_URI
+      - key: DATABASE_URL
         sync: false
       - key: JWT_ACCESS_SECRET
         generateValue: true

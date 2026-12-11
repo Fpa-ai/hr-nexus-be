@@ -1,17 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
-import {
-  RbacAuditEvent,
-  RbacAuditEventDocument,
-} from '../schemas/rbac-audit-event.schema';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
 
 export interface AuditInput {
-  orgId: Types.ObjectId;
+  orgId: string;
   action: string;
   actorId: string;
-  targetUserId?: Types.ObjectId | string;
-  targetRoleId?: Types.ObjectId | string;
+  targetUserId?: string;
+  targetRoleId?: string;
   detail?: Record<string, unknown>;
 }
 
@@ -19,10 +15,7 @@ export interface AuditInput {
 export class AuditService {
   private readonly logger = new Logger(AuditService.name);
 
-  constructor(
-    @InjectModel(RbacAuditEvent.name)
-    private readonly events: Model<RbacAuditEventDocument>,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   /**
    * Records an API action. Never throws: the change it describes has already been applied, so
@@ -30,18 +23,19 @@ export class AuditService {
    */
   async record(input: AuditInput): Promise<void> {
     try {
-      await this.events.create({
-        orgId: input.orgId,
-        action: input.action,
-        actorKind: 'user',
-        actorId: new Types.ObjectId(input.actorId),
-        targetUserId: input.targetUserId
-          ? new Types.ObjectId(String(input.targetUserId))
-          : undefined,
-        targetRoleId: input.targetRoleId
-          ? new Types.ObjectId(String(input.targetRoleId))
-          : undefined,
-        detail: input.detail,
+      await this.prisma.rbacAuditEvent.create({
+        data: {
+          orgId: input.orgId,
+          action: input.action,
+          actorKind: 'user',
+          actorId: input.actorId,
+          targetUserId: input.targetUserId,
+          targetRoleId: input.targetRoleId,
+          detail:
+            input.detail === undefined
+              ? undefined
+              : (input.detail as Prisma.InputJsonValue),
+        },
       });
     } catch (err) {
       this.logger.error(

@@ -1,21 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import type { AiCitation } from '@pulsefeedback/shared';
+import { isDbId } from '../../prisma/id.util';
+import { PrismaService } from '../../prisma/prisma.service';
 import { OrgService } from '../../org/org.service';
-import {
-  KnowledgeChunk,
-  KnowledgeChunkDocument,
-} from '../../schemas/knowledge-chunk.schema';
-import {
-  KnowledgeCollectionEntity,
-  KnowledgeCollectionDocument,
-} from '../../schemas/knowledge-collection.schema';
-import {
-  KnowledgeSource,
-  KnowledgeSourceDocument,
-} from '../../schemas/knowledge-source.schema';
 import { cosineSimilarity } from '../embedding/cosine-similarity.util';
 import { EMBEDDING_PROVIDER, type EmbeddingProvider } from '../embedding/embedding-provider';
 import {
@@ -142,15 +131,10 @@ const MIN_CURATED_CITATION_SCORE = 4;
 export class KnowledgeBaseService {
   constructor(
     private readonly org: OrgService,
-    @InjectModel(KnowledgeSource.name)
-    private readonly knowledgeSources: Model<KnowledgeSourceDocument>,
-    @InjectModel(KnowledgeChunk.name)
-    private readonly knowledgeChunks: Model<KnowledgeChunkDocument>,
+    private readonly prisma: PrismaService,
     @Inject(EMBEDDING_PROVIDER)
     private readonly embeddings: EmbeddingProvider,
     private readonly config: ConfigService,
-    @InjectModel(KnowledgeCollectionEntity.name)
-    private readonly collections: Model<KnowledgeCollectionDocument>,
   ) {}
 
   /**
@@ -170,24 +154,17 @@ export class KnowledgeBaseService {
    * results, never accidentally widens them.
    */
   private async resolveCollectionKeys(
-    orgObjectId: Types.ObjectId,
+    orgId: string,
     collectionIds?: string[] | null,
   ): Promise<string[] | null> {
     if (!collectionIds || collectionIds.length === 0) return null;
-    const objectIds: Types.ObjectId[] = [];
-    for (const id of collectionIds) {
-      try {
-        objectIds.push(new Types.ObjectId(id));
-      } catch {
-        // Malformed id — simply contributes nothing, never thrown back at the caller.
-      }
-    }
-    if (!objectIds.length) return [];
-    const docs = await this.collections
-      .find({ _id: { $in: objectIds }, orgId: orgObjectId })
-      .select('key')
-      .lean();
-    return [...new Set(docs.map((d) => d.key as string))];
+    const ids = collectionIds.filter((id) => isDbId(id));
+    if (!ids.length) return [];
+    const docs = await this.prisma.knowledgeCollection.findMany({
+      where: { orgId, id: { in: ids } },
+      select: { key: true },
+    });
+    return [...new Set(docs.map((d) => d.key))];
   }
 
   /** Configurable (KB_RETRIEVAL_TOP_K), clamped to [1, MAX_DOCUMENT_CHUNKS_CEILING]. */
@@ -227,64 +204,46 @@ export class KnowledgeBaseService {
     const q = query?.trim();
     if (!orgId || !q) return [];
 
-    let orgObjectId: Types.ObjectId;
-    try {
-      orgObjectId = new Types.ObjectId(orgId);
-    } catch {
-      return [];
-    }
+    if (!isDbId(orgId)) return [];
 
-    // A requested-but-unresolvable collection selection (resolveCollectionKeys
-    // returns []) must fail closed, not fall back to unscoped — a selection
-    // always actually narrows results, per the "never decorative" requirement.
-    const collectionKeys = await this.resolveCollectionKeys(orgObjectId, collectionIds);
+    const collectionKeys = await this.resolveCollectionKeys(orgId, collectionIds);
     if (collectionKeys && collectionKeys.length === 0) return [];
 
     const now = new Date();
-    const eligibilityFilters: Record<string, unknown>[] = [
-      { $or: [{ effectiveAt: null }, { effectiveAt: { $lte: now } }] },
-      { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] },
-    ];
-    // Fail closed: a source with a non-empty accessRoleIds allowlist is only
-    // eligible when the caller's own roleId is in it. If roleId is unknown
-    // (should not normally happen — every authenticated call has one), a
-    // restricted source is simply never eligible rather than guessing.
-    let roleObjectId: Types.ObjectId | null = null;
-    try {
-      roleObjectId = roleId ? new Types.ObjectId(roleId) : null;
-    } catch {
-      roleObjectId = null;
-    }
-    eligibilityFilters.push(
-      roleObjectId
-        ? { $or: [{ accessRoleIds: { $size: 0 } }, { accessRoleIds: roleObjectId }] }
-        : { accessRoleIds: { $size: 0 } },
-    );
+    const accessFilter: Prisma.KnowledgeSourceWhereInput = roleId && isDbId(roleId)
+      ? {
+          OR: [{ accessRoleIds: { isEmpty: true } }, { accessRoleIds: { has: roleId } }],
+        }
+      : { accessRoleIds: { isEmpty: true } };
 
-    const sourceQuery: Record<string, unknown> = {
-      orgId: orgObjectId,
-      status: 'published',
-      surfaces: surface,
-      $and: eligibilityFilters,
-    };
-    // null = no scoping requested, preserves the pre-existing default
-    // (unscoped) behavior exactly; a non-null, non-empty list narrows to
-    // only sources tagged with one of the selected collections' keys.
-    if (collectionKeys) sourceQuery.category = { $in: collectionKeys };
-
-    const eligibleSources = await this.knowledgeSources
-      .find(sourceQuery)
-      .select('_id title version category effectiveAt')
-      .lean();
+    const eligibleSources = await this.prisma.knowledgeSource.findMany({
+      where: {
+        orgId,
+        status: 'published',
+        surfaces: { has: surface },
+        AND: [
+          { OR: [{ effectiveAt: null }, { effectiveAt: { lte: now } }] },
+          { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+          accessFilter,
+        ],
+        ...(collectionKeys ? { category: { in: collectionKeys } } : {}),
+      },
+      select: { id: true, title: true, version: true, category: true, effectiveAt: true },
+    });
     if (!eligibleSources.length) return [];
 
     const eligibleById = new Map(
       eligibleSources.map((s) => [
-        String(s._id),
-        { title: s.title, version: s.version, category: s.category ?? null, effectiveAt: s.effectiveAt ?? null },
+        s.id,
+        {
+          title: s.title,
+          version: s.version,
+          category: s.category ?? null,
+          effectiveAt: s.effectiveAt ?? null,
+        },
       ]),
     );
-    const eligibleSourceObjectIds = [...eligibleById.keys()].map((id) => new Types.ObjectId(id));
+    const eligibleSourceIds = [...eligibleById.keys()];
 
     // Re-verification applies identically to both ranking signals below:
     // only trust a chunk if its parent source is still in the eligible
@@ -294,19 +253,19 @@ export class KnowledgeBaseService {
     // chunk (or a stale chunk's embedding) retrievable, with no separate
     // cache or embedding store to invalidate.
     const toVerifiedMatch = (chunk: {
-      sourceId: unknown;
+      sourceId: string;
       sourceVersion: number;
-      _id: unknown;
+      id: string;
       section?: string | null;
       text: string;
     }): DocumentChunkMatch | null => {
-      const parent = eligibleById.get(String(chunk.sourceId));
+      const parent = eligibleById.get(chunk.sourceId);
       if (!parent || parent.version !== chunk.sourceVersion) return null;
       return {
-        sourceId: String(chunk.sourceId),
+        sourceId: chunk.sourceId,
         sourceTitle: parent.title,
         sourceVersion: parent.version,
-        chunkId: String(chunk._id),
+        chunkId: chunk.id,
         section: chunk.section ?? null,
         text: chunk.text,
         category: parent.category,
@@ -314,17 +273,14 @@ export class KnowledgeBaseService {
       };
     };
 
-    // --- Keyword ranking: always available. With no embedding provider
-    // configured, this is the entirety of retrieval (the "safe
-    // keyword-only fallback"). ---
-    const keywordMatches = await this.knowledgeChunks
-      .find(
-        { orgId: orgObjectId, sourceId: { $in: eligibleSourceObjectIds }, $text: { $search: q } },
-        { score: { $meta: 'textScore' } },
-      )
-      .sort({ score: { $meta: 'textScore' } })
-      .limit(KEYWORD_CANDIDATE_LIMIT)
-      .lean();
+    const keywordMatches = await this.prisma.knowledgeChunk.findMany({
+      where: {
+        orgId,
+        sourceId: { in: eligibleSourceIds },
+        text: { contains: q, mode: 'insensitive' },
+      },
+      take: KEYWORD_CANDIDATE_LIMIT,
+    });
 
     const keywordRanked: DocumentChunkMatch[] = [];
     for (const chunk of keywordMatches) {
@@ -357,14 +313,31 @@ export class KnowledgeBaseService {
       try {
         const [queryVector] = await this.embeddings.embed([q]);
         if (queryVector) {
-          const candidates = await this.knowledgeChunks
-            .find({ orgId: orgObjectId, sourceId: { $in: eligibleSourceObjectIds }, embedding: { $ne: null } })
-            .select('_id sourceId sourceVersion section text embedding')
-            .limit(MAX_CHUNKS_FOR_SIMILARITY)
-            .lean();
+          const candidates = await this.prisma.knowledgeChunk.findMany({
+            where: {
+              orgId,
+              sourceId: { in: eligibleSourceIds },
+              NOT: { embedding: { equals: Prisma.DbNull } },
+            },
+            select: {
+              id: true,
+              sourceId: true,
+              sourceVersion: true,
+              section: true,
+              text: true,
+              embedding: true,
+            },
+            take: MAX_CHUNKS_FOR_SIMILARITY,
+          });
 
           const scored = candidates
-            .map((c) => ({ chunk: c, similarity: cosineSimilarity(queryVector, c.embedding ?? []) }))
+            .map((c) => ({
+              chunk: c,
+              similarity: cosineSimilarity(
+                queryVector,
+                Array.isArray(c.embedding) ? (c.embedding as number[]) : [],
+              ),
+            }))
             .filter((c) => c.similarity >= MIN_SEMANTIC_SIMILARITY)
             .sort((a, b) => b.similarity - a.similarity);
 

@@ -5,7 +5,7 @@ import {
   KNOWLEDGE_FEEDBACK_ISSUE_TYPES,
   KNOWLEDGE_FEEDBACK_RATINGS,
   KNOWLEDGE_FEEDBACK_STATUSES,
-} from '../../schemas/knowledge-feedback.schema';
+} from '../knowledge-feedback.constants';
 
 export class SubmitKnowledgeFeedbackDto {
   @IsOptional()

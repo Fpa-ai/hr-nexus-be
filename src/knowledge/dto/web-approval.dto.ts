@@ -1,5 +1,5 @@
 import { IsIn, IsString, MaxLength } from 'class-validator';
-import { WEB_APPROVAL_TYPES } from '../../schemas/knowledge-web-approval.schema';
+import { WEB_APPROVAL_TYPES } from '../knowledge-web-approval.constants';
 
 export class CreateWebApprovalDto {
   @IsIn(WEB_APPROVAL_TYPES)

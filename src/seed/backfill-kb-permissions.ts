@@ -1,9 +1,5 @@
-import { NestFactory } from '@nestjs/core';
-import { getModelToken } from '@nestjs/mongoose';
-import type { Model } from 'mongoose';
+import { PrismaClient } from '@prisma/client';
 import type { PermissionKey } from '@pulsefeedback/shared';
-import { AppModule } from '../app.module';
-import { Role, RoleDocument } from '../schemas/role.schema';
 import { COVERED_ROLE_NAMES, computeKbPermissionGrants } from './kb-permissions-backfill.util';
 
 /**
@@ -57,21 +53,14 @@ export type KbPermissionsBackfillResult = {
 };
 
 type RoleLike = {
-  _id: unknown;
-  orgId: unknown;
+  id: string;
+  orgId: string;
   permissions?: PermissionKey[];
 };
 
-/**
- * The minimal Mongoose Model surface this needs — kept as an explicit
- * interface (rather than importing Model<RoleDocument> here) so tests can
- * pass a plain jest-mocked object with no real Mongoose/Nest wiring,
- * exactly like kb-permissions-backfill.util.spec.ts already does for the
- * pure permission-set math this builds on.
- */
 export type RoleModelLike = {
-  find(filter: { name: string }): { lean(): Promise<RoleLike[]> };
-  updateOne(filter: { _id: unknown }, update: unknown): Promise<unknown>;
+  findByName(name: string): Promise<RoleLike[]>;
+  addPermissions(roleId: string, permissions: PermissionKey[]): Promise<void>;
 };
 
 /**
@@ -95,7 +84,7 @@ export async function runKbPermissionsBackfill(
   const logLines: string[] = [];
 
   for (const roleName of COVERED_ROLE_NAMES) {
-    const roles = await roleModel.find({ name: roleName }).lean();
+    const roles = await roleModel.findByName(roleName);
     for (const role of roles) {
       checked += 1;
       const missing = computeKbPermissionGrants(roleName, role.permissions ?? []);
@@ -104,13 +93,10 @@ export async function runKbPermissionsBackfill(
       changed += 1;
       logLines.push(
         `${opts.dryRun ? '[dry-run] would grant' : 'granting'} [${missing.join(', ')}] to role "${roleName}" ` +
-          `(org ${String(role.orgId)}, role ${String(role._id)})`,
+          `(org ${role.orgId}, role ${role.id})`,
       );
       if (!opts.dryRun) {
-        await roleModel.updateOne(
-          { _id: role._id },
-          { $addToSet: { permissions: { $each: missing } } },
-        );
+        await roleModel.addPermissions(role.id, missing);
       }
     }
   }
@@ -135,10 +121,33 @@ export async function runKbPermissionsBackfill(
 
 async function run() {
   const dryRun = process.argv.includes('--dry-run');
-  const app = await NestFactory.createApplicationContext(AppModule, { logger: false });
+  if (!process.env.DATABASE_URL) {
+    throw new Error('DATABASE_URL is not set.');
+  }
+  const prisma = new PrismaClient();
+  const roleModel: RoleModelLike = {
+    findByName: async (name) => {
+      const rows = await prisma.role.findMany({
+        where: { name },
+        select: { id: true, orgId: true, permissions: true },
+      });
+      return rows.map((r) => ({
+        id: r.id,
+        orgId: r.orgId,
+        permissions: r.permissions as PermissionKey[],
+      }));
+    },
+    addPermissions: async (roleId, permissions) => {
+      const role = await prisma.role.findUniqueOrThrow({ where: { id: roleId } });
+      const merged = [...new Set([...role.permissions, ...permissions])];
+      await prisma.role.update({
+        where: { id: roleId },
+        data: { permissions: merged },
+      });
+    },
+  };
 
   try {
-    const roleModel = app.get<Model<RoleDocument>>(getModelToken(Role.name));
     const result = await runKbPermissionsBackfill(roleModel, { dryRun });
 
     // Deliberately console.log, not the Nest Logger class — see the file
@@ -156,7 +165,7 @@ async function run() {
       );
     }
   } finally {
-    await app.close();
+    await prisma.$disconnect();
   }
 }
 

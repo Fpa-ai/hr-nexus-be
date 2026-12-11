@@ -4,8 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { FilterQuery, Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import type {
   CreateSessionTemplateInput,
   DuplicateSessionTemplateInput,
@@ -17,19 +16,11 @@ import type {
   SessionType,
   UpdateSessionTemplateInput,
 } from '@pulsefeedback/shared';
-import { escapeRegex } from '../common/escape-regex.util';
-import {
-  ReportTemplate,
-  ReportTemplateDocument,
-} from '../schemas/report-template.schema';
-import {
-  SessionTemplate,
-  SessionTemplateDocument,
-} from '../schemas/session-template.schema';
+import { isDbId } from '../prisma/id.util';
+import { PrismaService } from '../prisma/prisma.service';
 
 export type TemplateActor = { orgId: string; userId: string };
 
-/** Incoming topic — `order` is optional and filled from position. */
 export type TemplateTopicInput = Omit<SessionTopic, 'order'> & {
   order?: number;
 };
@@ -37,7 +28,6 @@ type WithTopicInput<T> = Omit<T, 'topics'> & { topics?: TemplateTopicInput[] };
 
 export interface ListSessionTemplatesFilter {
   sessionType?: SessionType;
-  /** Defaults to `published`; `all` returns every status. */
   status?: SessionTemplateStatus | 'all';
   visibility?: SessionTemplateVisibility;
   category?: string;
@@ -46,46 +36,6 @@ export interface ListSessionTemplatesFilter {
   search?: string;
 }
 
-/** Reads a string field from a lean document, with a fallback. */
-const str = (v: unknown, fallback = ''): string =>
-  typeof v === 'string' ? v : fallback;
-/** Stringifies an ObjectId-like value (or returns null when unset). */
-const idStr = (v: unknown): string | null =>
-  v ? (v as Types.ObjectId).toString() : null;
-
-/** Documents created before metadata existed have no status — treat as published. */
-const PUBLISHED_FILTER: FilterQuery<SessionTemplateDocument> = {
-  $or: [{ status: 'published' }, { status: { $exists: false } }],
-};
-
-/**
- * Templates the actor may see: system templates, their org's shared
- * templates, and private templates they created themselves.
- */
-export function sessionTemplateAccessFilter(
-  actor: TemplateActor,
-): FilterQuery<SessionTemplateDocument> {
-  const orgId = new Types.ObjectId(actor.orgId);
-  const own: FilterQuery<SessionTemplateDocument>[] = Types.ObjectId.isValid(
-    actor.userId,
-  )
-    ? [
-        {
-          orgId,
-          visibility: 'private',
-          createdBy: new Types.ObjectId(actor.userId),
-        },
-      ]
-    : [];
-  return {
-    $or: [{ orgId: null }, { orgId, visibility: { $ne: 'private' } }, ...own],
-  };
-}
-
-/**
- * Cleans topics for storage: assigns ids/order, keeps survey response
- * settings only for surveys, and checks options make sense for the type.
- */
 export function normalizeTemplateTopics(
   topics: TemplateTopicInput[] | undefined,
   sessionType: SessionType,
@@ -112,7 +62,6 @@ export function normalizeTemplateTopics(
         `Topic "${topic.title}" scale labels need at least 2 options`,
       );
     }
-    // Text and yes/no answers have fixed formats, so options don't apply.
     if (
       (t.responseType === 'multiple_choice' || t.responseType === 'scale') &&
       options.length > 0
@@ -123,23 +72,32 @@ export function normalizeTemplateTopics(
   });
 }
 
+export function sessionTemplateAccessWhere(
+  actor: TemplateActor,
+): Prisma.SessionTemplateWhereInput {
+  const own: Prisma.SessionTemplateWhereInput[] = isDbId(actor.userId)
+    ? [{ orgId: actor.orgId, visibility: 'private', createdBy: actor.userId }]
+    : [];
+  return {
+    OR: [
+      { orgId: null },
+      { orgId: actor.orgId, visibility: { not: 'private' } },
+      ...own,
+    ],
+  };
+}
+
 @Injectable()
 export class TemplatesService {
-  constructor(
-    @InjectModel(ReportTemplate.name)
-    private readonly reportTemplates: Model<ReportTemplateDocument>,
-    @InjectModel(SessionTemplate.name)
-    private readonly sessionTemplates: Model<SessionTemplateDocument>,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async listReportTemplates(orgId: string, sessionType?: SessionType) {
-    const filter: Record<string, unknown> = {
-      $or: [{ orgId: null }, { orgId: new Types.ObjectId(orgId) }],
-    };
-    const docs = await this.reportTemplates
-      .find(filter)
-      .sort({ name: 1 })
-      .lean();
+    const docs = await this.prisma.reportTemplate.findMany({
+      where: {
+        OR: [{ orgId: null }, { orgId }],
+      },
+      orderBy: { name: 'asc' },
+    });
     let items = docs.map((d) => this.toReportDto(d));
     if (sessionType) {
       items = items.filter((t) => t.sessionTypes.includes(sessionType));
@@ -147,25 +105,20 @@ export class TemplatesService {
     return { items };
   }
 
-  /**
-   * A report template the org may use (a system one or its own), or null when the id is
-   * invalid, unknown or another organisation's.
-   */
   async findReportTemplate(
     orgId: string,
     id: string,
   ): Promise<ReportTemplateDto | null> {
-    if (!Types.ObjectId.isValid(id)) return null;
-    const doc = await this.reportTemplates
-      .findOne({
-        _id: new Types.ObjectId(id),
-        $or: [{ orgId: null }, { orgId: new Types.ObjectId(orgId) }],
-      })
-      .lean();
+    if (!isDbId(id)) return null;
+    const doc = await this.prisma.reportTemplate.findFirst({
+      where: {
+        id,
+        OR: [{ orgId: null }, { orgId }],
+      },
+    });
     return doc ? this.toReportDto(doc) : null;
   }
 
-  /** @deprecated alias kept for older call sites */
   async list(orgId: string, sessionType?: SessionType) {
     return this.listReportTemplates(orgId, sessionType);
   }
@@ -174,33 +127,41 @@ export class TemplatesService {
     actor: TemplateActor,
     query: ListSessionTemplatesFilter = {},
   ) {
-    const and: FilterQuery<SessionTemplateDocument>[] = [
-      sessionTemplateAccessFilter(actor),
+    const and: Prisma.SessionTemplateWhereInput[] = [
+      sessionTemplateAccessWhere(actor),
     ];
     const status = query.status ?? 'published';
-    if (status === 'published') and.push(PUBLISHED_FILTER);
-    else if (status !== 'all') and.push({ status });
+    if (status === 'published') {
+      and.push({ status: 'published' });
+    } else if (status !== 'all') {
+      and.push({ status });
+    }
 
-    if (query.visibility === 'system') {
-      and.push({ orgId: null });
-    } else if (query.visibility === 'organization') {
-      and.push({ orgId: { $ne: null }, visibility: { $ne: 'private' } });
+    if (query.visibility === 'system') and.push({ orgId: null });
+    else if (query.visibility === 'organization') {
+      and.push({ orgId: { not: null }, visibility: { not: 'private' } });
     } else if (query.visibility === 'private') {
       and.push({ visibility: 'private' });
     }
     if (query.sessionType) and.push({ sessionType: query.sessionType });
     if (query.category) and.push({ category: query.category });
     if (query.pack) and.push({ pack: query.pack });
-    if (query.tag) and.push({ tags: query.tag });
+    if (query.tag) and.push({ tags: { has: query.tag } });
     if (query.search?.trim()) {
-      const re = new RegExp(escapeRegex(query.search.trim()), 'i');
-      and.push({ $or: [{ name: re }, { description: re }, { tags: re }] });
+      const q = query.search.trim();
+      and.push({
+        OR: [
+          { name: { contains: q, mode: 'insensitive' } },
+          { description: { contains: q, mode: 'insensitive' } },
+          { tags: { has: q } },
+        ],
+      });
     }
 
-    const docs = await this.sessionTemplates
-      .find({ $and: and })
-      .sort({ name: 1 })
-      .lean();
+    const docs = await this.prisma.sessionTemplate.findMany({
+      where: { AND: and },
+      orderBy: { name: 'asc' },
+    });
     return { items: docs.map((d) => this.toSessionDto(d)) };
   }
 
@@ -213,28 +174,27 @@ export class TemplatesService {
     actor: TemplateActor,
     input: WithTopicInput<CreateSessionTemplateInput>,
   ) {
-    const doc = await this.sessionTemplates.create({
-      orgId: new Types.ObjectId(actor.orgId),
-      name: input.name.trim(),
-      description: input.description?.trim() ?? '',
-      sessionType: input.sessionType,
-      goalPrompt: input.goalPrompt ?? null,
-      topics: normalizeTemplateTopics(input.topics, input.sessionType),
-      tone: input.tone ?? null,
-      category: input.category?.trim() || 'Other',
-      tags: input.tags ?? [],
-      audience: input.audience?.trim() ?? '',
-      estimatedDurationMinutes: input.estimatedDurationMinutes ?? 15,
-      visibility: input.visibility ?? 'organization',
-      createdBy: this.userObjectId(actor),
-      // Published by default so new outlines appear in the session wizard.
-      status: input.status ?? 'published',
-      rolloutSuggestion: input.rolloutSuggestion?.trim() ?? '',
-      version: 1,
+    const doc = await this.prisma.sessionTemplate.create({
+      data: {
+        orgId: actor.orgId,
+        name: input.name.trim(),
+        description: input.description?.trim() ?? '',
+        sessionType: input.sessionType,
+        goalPrompt: input.goalPrompt ?? null,
+        topics: normalizeTemplateTopics(input.topics, input.sessionType) as unknown as Prisma.InputJsonValue,
+        tone: input.tone ?? null,
+        category: input.category?.trim() || 'Other',
+        tags: input.tags ?? [],
+        audience: input.audience?.trim() ?? '',
+        estimatedDurationMinutes: input.estimatedDurationMinutes ?? 15,
+        visibility: input.visibility ?? 'organization',
+        createdBy: isDbId(actor.userId) ? actor.userId : null,
+        status: input.status ?? 'published',
+        rolloutSuggestion: input.rolloutSuggestion?.trim() ?? '',
+        version: 1,
+      },
     });
-    return this.toSessionDto(
-      doc.toObject() as unknown as Record<string, unknown>,
-    );
+    return this.toSessionDto(doc);
   }
 
   async updateSessionTemplate(
@@ -243,56 +203,45 @@ export class TemplatesService {
     input: WithTopicInput<UpdateSessionTemplateInput>,
   ) {
     const existing = await this.findAccessible(actor, id);
-    if (existing.orgId === null || existing.orgId === undefined) {
+    if (existing.orgId === null) {
       throw new ForbiddenException(
         'System templates are read-only. Duplicate the template to customize it.',
       );
     }
 
-    const updates: Record<string, unknown> = {};
-    if (input.name !== undefined) updates.name = input.name.trim();
-    if (input.description !== undefined) {
-      updates.description = input.description.trim();
-    }
-    if (input.sessionType !== undefined) {
-      updates.sessionType = input.sessionType;
-    }
-    if (input.goalPrompt !== undefined) updates.goalPrompt = input.goalPrompt;
-    if (input.tone !== undefined) updates.tone = input.tone;
-    if (input.category !== undefined) {
-      updates.category = input.category.trim() || 'Other';
-    }
-    if (input.tags !== undefined) updates.tags = input.tags;
-    if (input.audience !== undefined) updates.audience = input.audience.trim();
+    const data: Prisma.SessionTemplateUpdateInput = {};
+    if (input.name !== undefined) data.name = input.name.trim();
+    if (input.description !== undefined) data.description = input.description.trim();
+    if (input.sessionType !== undefined) data.sessionType = input.sessionType;
+    if (input.goalPrompt !== undefined) data.goalPrompt = input.goalPrompt;
+    if (input.tone !== undefined) data.tone = input.tone;
+    if (input.category !== undefined) data.category = input.category.trim() || 'Other';
+    if (input.tags !== undefined) data.tags = input.tags;
+    if (input.audience !== undefined) data.audience = input.audience.trim();
     if (input.estimatedDurationMinutes !== undefined) {
-      updates.estimatedDurationMinutes = input.estimatedDurationMinutes;
+      data.estimatedDurationMinutes = input.estimatedDurationMinutes;
     }
-    if (input.visibility !== undefined) updates.visibility = input.visibility;
-    if (input.status !== undefined) updates.status = input.status;
+    if (input.visibility !== undefined) data.visibility = input.visibility;
+    if (input.status !== undefined) data.status = input.status;
     if (input.rolloutSuggestion !== undefined) {
-      updates.rolloutSuggestion = input.rolloutSuggestion.trim();
+      data.rolloutSuggestion = input.rolloutSuggestion.trim();
     }
-    // Re-check topics when either they or the session type change.
     if (input.topics !== undefined || input.sessionType !== undefined) {
-      updates.topics = normalizeTemplateTopics(
-        input.topics ?? (existing.topics as SessionTopic[]),
-        input.sessionType ?? (existing.sessionType as SessionType),
-      );
+      data.topics = normalizeTemplateTopics(
+        input.topics ?? (existing.topics as unknown as SessionTopic[]),
+        (input.sessionType ?? existing.sessionType) as SessionType,
+      ) as unknown as Prisma.InputJsonValue;
     }
-    if (Object.keys(updates).length === 0) return this.toSessionDto(existing);
+    if (Object.keys(data).length === 0) return this.toSessionDto(existing);
 
-    const doc = await this.sessionTemplates
-      .findOneAndUpdate(
-        { _id: existing._id, orgId: existing.orgId },
-        { $set: updates, $inc: { version: 1 } },
-        { new: true },
-      )
-      .lean();
-    if (!doc) throw new NotFoundException('Session template not found');
+    data.version = { increment: 1 };
+    const doc = await this.prisma.sessionTemplate.update({
+      where: { id: existing.id },
+      data,
+    });
     return this.toSessionDto(doc);
   }
 
-  /** Copies any visible template (system ones included) into the actor's org. */
   async duplicateSessionTemplate(
     actor: TemplateActor,
     id: string,
@@ -300,104 +249,110 @@ export class TemplatesService {
   ) {
     const src = await this.findAccessible(actor, id);
     const sessionType = src.sessionType as SessionType;
-    const doc = await this.sessionTemplates.create({
-      orgId: new Types.ObjectId(actor.orgId),
-      name: input.name?.trim() || `${str(src.name)} (copy)`,
-      description: str(src.description),
-      sessionType,
-      goalPrompt: (src.goalPrompt as string | null) ?? null,
-      topics: normalizeTemplateTopics(
-        Array.isArray(src.topics) ? (src.topics as SessionTopic[]) : [],
+    const doc = await this.prisma.sessionTemplate.create({
+      data: {
+        orgId: actor.orgId,
+        name: input.name?.trim() || `${src.name} (copy)`,
+        description: src.description,
         sessionType,
-      ),
-      tone: (src.tone as string | null) ?? null,
-      category: (src.category as string | undefined) ?? 'Other',
-      tags: Array.isArray(src.tags) ? (src.tags as string[]) : [],
-      audience: (src.audience as string | undefined) ?? '',
-      estimatedDurationMinutes:
-        (src.estimatedDurationMinutes as number | undefined) ?? 15,
-      visibility: input.visibility ?? 'organization',
-      createdBy: this.userObjectId(actor),
-      status: input.status ?? 'draft',
-      rolloutSuggestion: (src.rolloutSuggestion as string | undefined) ?? '',
-      sourceTemplateId: src._id as Types.ObjectId,
-      version: 1,
+        goalPrompt: src.goalPrompt,
+        topics: normalizeTemplateTopics(
+          Array.isArray(src.topics) ? (src.topics as unknown as SessionTopic[]) : [],
+          sessionType,
+        ) as unknown as Prisma.InputJsonValue,
+        tone: src.tone,
+        category: src.category ?? 'Other',
+        tags: src.tags,
+        audience: src.audience,
+        estimatedDurationMinutes: src.estimatedDurationMinutes,
+        visibility: input.visibility ?? 'organization',
+        createdBy: isDbId(actor.userId) ? actor.userId : null,
+        status: input.status ?? 'draft',
+        rolloutSuggestion: src.rolloutSuggestion,
+        sourceTemplateId: src.id,
+        version: 1,
+      },
     });
-    return this.toSessionDto(
-      doc.toObject() as unknown as Record<string, unknown>,
-    );
+    return this.toSessionDto(doc);
   }
 
-  private async findAccessible(
-    actor: TemplateActor,
-    id: string,
-  ): Promise<Record<string, unknown>> {
-    if (!Types.ObjectId.isValid(id)) {
-      throw new NotFoundException('Session template not found');
-    }
-    const doc = await this.sessionTemplates
-      .findOne({
-        $and: [
-          { _id: new Types.ObjectId(id) },
-          sessionTemplateAccessFilter(actor),
-        ],
-      })
-      .lean();
+  private async findAccessible(actor: TemplateActor, id: string) {
+    if (!isDbId(id)) throw new NotFoundException('Session template not found');
+    const doc = await this.prisma.sessionTemplate.findFirst({
+      where: {
+        AND: [{ id }, sessionTemplateAccessWhere(actor)],
+      },
+    });
     if (!doc) throw new NotFoundException('Session template not found');
     return doc;
   }
 
-  private userObjectId(actor: TemplateActor): Types.ObjectId | null {
-    return Types.ObjectId.isValid(actor.userId)
-      ? new Types.ObjectId(actor.userId)
-      : null;
-  }
-
-  private toReportDto(d: Record<string, unknown>): ReportTemplateDto {
+  private toReportDto(d: {
+    id: string;
+    orgId: string | null;
+    name: string;
+    description: string;
+    kind: string;
+    sessionTypes: string[];
+  }): ReportTemplateDto {
     return {
-      id: String(d._id),
-      orgId: d.orgId ? String(d.orgId) : null,
-      name: String(d.name),
-      description: String(d.description ?? ''),
+      id: d.id,
+      orgId: d.orgId,
+      name: d.name,
+      description: d.description ?? '',
       kind: d.kind as ReportTemplateDto['kind'],
-      sessionTypes: (d.sessionTypes as SessionType[]) ?? [
-        'one_on_one',
-        'survey',
-      ],
+      sessionTypes: (d.sessionTypes as SessionType[]) ?? ['one_on_one', 'survey'],
     };
   }
 
-  /** Fills defaults for documents created before metadata fields existed. */
-  toSessionDto(d: Record<string, unknown>): SessionTemplateDto {
+  toSessionDto(d: {
+    id: string;
+    orgId: string | null;
+    name: string;
+    description: string;
+    sessionType: string;
+    goalPrompt: string | null;
+    topics: unknown;
+    tone: string | null;
+    category: string;
+    tags: string[];
+    audience: string;
+    estimatedDurationMinutes: number;
+    visibility: string;
+    createdBy: string | null;
+    version: number;
+    status: string;
+    rolloutSuggestion: string;
+    pack: string | null;
+    sourceTemplateId: string | null;
+    createdAt: Date;
+    updatedAt: Date;
+  }): SessionTemplateDto {
     const isSystem = !d.orgId;
-    const toIso = (v: unknown) => (v instanceof Date ? v.toISOString() : null);
-    const createdAt = toIso(d.createdAt) ?? new Date().toISOString();
     return {
-      id: idStr(d._id) ?? '',
-      orgId: isSystem ? null : idStr(d.orgId),
-      name: str(d.name),
-      description: str(d.description),
+      id: d.id,
+      orgId: isSystem ? null : d.orgId,
+      name: d.name,
+      description: d.description,
       sessionType: d.sessionType as SessionType,
-      goalPrompt: (d.goalPrompt as string | null) ?? null,
+      goalPrompt: d.goalPrompt,
       topics: Array.isArray(d.topics) ? (d.topics as SessionTopic[]) : [],
-      tone: (d.tone as string | null) ?? null,
-      createdAt,
-      category: (d.category as string | undefined) ?? 'Other',
-      tags: Array.isArray(d.tags) ? (d.tags as string[]) : [],
-      audience: (d.audience as string | undefined) ?? '',
-      estimatedDurationMinutes:
-        (d.estimatedDurationMinutes as number | undefined) ?? 15,
+      tone: d.tone,
+      createdAt: d.createdAt.toISOString(),
+      category: d.category ?? 'Other',
+      tags: d.tags,
+      audience: d.audience,
+      estimatedDurationMinutes: d.estimatedDurationMinutes,
       visibility: isSystem
         ? 'system'
-        : ((d.visibility as SessionTemplateVisibility | undefined) ??
-          'organization'),
-      createdBy: idStr(d.createdBy),
-      updatedAt: toIso(d.updatedAt) ?? createdAt,
-      version: (d.version as number | undefined) ?? 1,
-      status: (d.status as SessionTemplateStatus | undefined) ?? 'published',
-      rolloutSuggestion: (d.rolloutSuggestion as string | undefined) ?? '',
-      pack: (d.pack as string | null | undefined) ?? null,
-      sourceTemplateId: idStr(d.sourceTemplateId),
+        : ((d.visibility as SessionTemplateVisibility) ?? 'organization'),
+      createdBy: d.createdBy,
+      updatedAt: d.updatedAt.toISOString(),
+      version: d.version,
+      status: d.status as SessionTemplateStatus,
+      rolloutSuggestion: d.rolloutSuggestion,
+      pack: d.pack,
+      sourceTemplateId: d.sourceTemplateId,
       readOnly: isSystem,
     };
   }

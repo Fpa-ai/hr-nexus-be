@@ -5,8 +5,6 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
 import type { AssignableRole, OrgUser } from '@pulsefeedback/shared';
 import { AuditService } from '../roles/audit.service';
 import {
@@ -17,24 +15,13 @@ import {
   type Caller,
   type RoleLike,
 } from '../roles/role-authority.service';
-import { Role, RoleDocument } from '../schemas/role.schema';
-import { User, UserDocument } from '../schemas/user.schema';
-
-type UserLean = {
-  _id: Types.ObjectId;
-  orgId: Types.ObjectId;
-  email: string;
-  name: string;
-  roleId: Types.ObjectId;
-  locale?: string;
-  createdAt?: Date;
-};
+import { isDbId } from '../prisma/id.util';
+import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
 export class UsersService {
   constructor(
-    @InjectModel(User.name) private readonly users: Model<UserDocument>,
-    @InjectModel(Role.name) private readonly roles: Model<RoleDocument>,
+    private readonly prisma: PrismaService,
     private readonly authority: RoleAuthorityService,
     private readonly audit: AuditService,
   ) {}
@@ -42,17 +29,30 @@ export class UsersService {
   async list(caller: Caller): Promise<{ items: OrgUser[] }> {
     const actor = await this.authority.loadActor(caller, 'users:read');
     const [userDocs, roleDocs] = await Promise.all([
-      this.users.find({ orgId: actor.orgId }).sort({ name: 1 }).lean(),
-      this.roles.find({ orgId: actor.orgId }).lean(),
+      this.prisma.user.findMany({
+        where: { orgId: actor.orgId },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.role.findMany({ where: { orgId: actor.orgId } }),
     ]);
-    const roleById = new Map(
-      (roleDocs as unknown as RoleLike[]).map((r) => [String(r._id), r]),
+    const roleById = new Map<string, RoleLike>(
+      roleDocs.map((r) => [
+        r.id,
+        {
+          id: r.id,
+          name: r.name,
+          permissions: r.permissions,
+          kind:
+            r.kind === 'custom' || r.kind === 'owner' ? r.kind : undefined,
+          grants: r.grants,
+        },
+      ]),
     );
 
     return {
       items: userDocs.map((u) => {
-        const role = roleById.get(String(u.roleId));
-        const blocked = this.changeBlockedReason(actor, String(u._id), role);
+        const role = roleById.get(u.roleId);
+        const blocked = this.changeBlockedReason(actor, u.id, role);
         return {
           ...this.toOrgUser(u, role?.name ?? 'Unknown', role?.kind),
           canChangeRole: blocked === null,
@@ -65,18 +65,33 @@ export class UsersService {
   /** Roles the caller may hand out: org-scoped, never Owner, never beyond their own authority. */
   async assignableRoles(caller: Caller): Promise<{ items: AssignableRole[] }> {
     const actor = await this.authority.loadActor(caller, 'users:write');
-    const docs = (await this.roles
-      .find({ orgId: actor.orgId })
-      .sort({ name: 1 })
-      .lean()) as unknown as RoleLike[];
+    const docs = await this.prisma.role.findMany({
+      where: { orgId: actor.orgId },
+      orderBy: { name: 'asc' },
+    });
     return {
       items: docs
-        .filter((r) => mayAssign(actor, r))
         .map((r) => ({
-          id: String(r._id),
+          id: r.id,
           name: r.name,
-          kind: r.kind === 'custom' ? 'custom' : 'system',
-        })),
+          kind: r.kind === 'custom' ? ('custom' as const) : ('system' as const),
+          permissions: r.permissions,
+          grants: r.grants,
+          kindRaw: r.kind,
+        }))
+        .filter((r) =>
+          mayAssign(actor, {
+            id: r.id,
+            name: r.name,
+            permissions: r.permissions,
+            kind:
+              r.kindRaw === 'custom' || r.kindRaw === 'owner'
+                ? r.kindRaw
+                : undefined,
+            grants: r.grants,
+          }),
+        )
+        .map(({ id, name, kind }) => ({ id, name, kind })),
     };
   }
 
@@ -85,26 +100,34 @@ export class UsersService {
     userId: string,
     roleId: string,
   ): Promise<OrgUser> {
-    // Fresh read of the caller: the JWT permission list can be hours stale.
     const actor = await this.authority.loadActor(caller, 'users:write');
 
-    if (!Types.ObjectId.isValid(userId) || !Types.ObjectId.isValid(roleId)) {
+    if (!isDbId(userId) || !isDbId(roleId)) {
       throw new BadRequestException('Invalid user or role id');
     }
     if (userId === actor.userId) {
       throw new ForbiddenException('You cannot change your own role.');
     }
 
-    // Both lookups are scoped to the caller's organization, never to client-supplied org data.
-    const role = (await this.roles
-      .findOne({ _id: roleId, orgId: actor.orgId })
-      .lean()) as unknown as RoleLike | null;
-    if (!role) {
+    const roleRow = await this.prisma.role.findFirst({
+      where: { id: roleId, orgId: actor.orgId },
+    });
+    if (!roleRow) {
       throw new BadRequestException('Role not found in this organization');
     }
-    const target = await this.users
-      .findOne({ _id: userId, orgId: actor.orgId })
-      .lean();
+    const role: RoleLike = {
+      id: roleRow.id,
+      name: roleRow.name,
+      permissions: roleRow.permissions,
+      kind:
+        roleRow.kind === 'custom' || roleRow.kind === 'owner'
+          ? roleRow.kind
+          : undefined,
+      grants: roleRow.grants,
+    };
+    const target = await this.prisma.user.findFirst({
+      where: { id: userId, orgId: actor.orgId },
+    });
     if (!target) throw new NotFoundException('User not found');
 
     if (isOwnerRole(role)) {
@@ -117,11 +140,22 @@ export class UsersService {
         'You cannot assign a role with permissions beyond your own.',
       );
     }
-    const current = (await this.roles
-      .findOne({ _id: target.roleId, orgId: actor.orgId })
-      .lean()) as unknown as RoleLike | null;
+    const currentRow = await this.prisma.role.findFirst({
+      where: { id: target.roleId, orgId: actor.orgId },
+    });
+    const current: RoleLike | null = currentRow
+      ? {
+          id: currentRow.id,
+          name: currentRow.name,
+          permissions: currentRow.permissions,
+          kind:
+            currentRow.kind === 'custom' || currentRow.kind === 'owner'
+              ? currentRow.kind
+              : undefined,
+          grants: currentRow.grants,
+        }
+      : null;
     if (current && isOwnerRole(current)) {
-      // Last-Owner protection: the Owner's role can only be changed by the operator CLI.
       throw new ForbiddenException(
         "The Owner's role is protected and cannot be changed here.",
       );
@@ -132,42 +166,43 @@ export class UsersService {
       );
     }
 
-    // Conditional on the role we just read, so a concurrent change is a 409, not a silent overwrite.
-    const updated = await this.users
-      .findOneAndUpdate(
-        { _id: target._id, orgId: actor.orgId, roleId: target.roleId },
-        { $set: { roleId: role._id } },
-        { new: true },
-      )
-      .lean();
-    if (!updated) {
+    const updateResult = await this.prisma.user.updateMany({
+      where: {
+        id: target.id,
+        orgId: actor.orgId,
+        roleId: target.roleId,
+      },
+      data: { roleId: role.id },
+    });
+    if (updateResult.count === 0) {
       throw new ConflictException(
         "This user's role changed since you loaded it. Reload and try again.",
       );
     }
 
-    // The role could have been deleted between the lookup and the write; never leave a dangling id.
-    const stillThere = await this.roles.exists({
-      _id: role._id,
-      orgId: actor.orgId,
+    const stillThere = await this.prisma.role.findFirst({
+      where: { id: role.id, orgId: actor.orgId },
     });
     if (!stillThere) {
-      await this.users.updateOne(
-        { _id: target._id, orgId: actor.orgId, roleId: role._id },
-        { $set: { roleId: target.roleId } },
-      );
+      await this.prisma.user.updateMany({
+        where: { id: target.id, orgId: actor.orgId, roleId: role.id },
+        data: { roleId: target.roleId },
+      });
       throw new ConflictException(
         'That role was deleted while you were assigning it.',
       );
     }
 
+    const updated = await this.prisma.user.findUnique({ where: { id: target.id } });
+    if (!updated) throw new NotFoundException('User not found');
+
     await this.audit.record({
       orgId: actor.orgId,
       action: 'user.role.assign',
       actorId: actor.userId,
-      targetUserId: target._id,
-      targetRoleId: role._id,
-      detail: { fromRoleId: String(target.roleId), toRoleId: String(role._id) },
+      targetUserId: target.id,
+      targetRoleId: role.id,
+      detail: { fromRoleId: target.roleId, toRoleId: role.id },
     });
 
     return {
@@ -177,7 +212,6 @@ export class UsersService {
     };
   }
 
-  /** Why the caller cannot change `userId`'s role, or null. Used for display; the write re-checks. */
   private changeBlockedReason(
     actor: Actor,
     userId: string,
@@ -197,16 +231,24 @@ export class UsersService {
   }
 
   private toOrgUser(
-    u: UserLean,
+    u: {
+      id: string;
+      orgId: string;
+      email: string;
+      name: string;
+      roleId: string;
+      locale: string;
+      createdAt: Date;
+    },
     roleName: string,
     kind?: 'custom' | 'owner',
   ): OrgUser {
     return {
-      id: String(u._id),
-      orgId: String(u.orgId),
+      id: u.id,
+      orgId: u.orgId,
       email: u.email,
       name: u.name,
-      roleId: String(u.roleId),
+      roleId: u.roleId,
       roleName,
       roleKind: kind === 'custom' ? 'custom' : 'system',
       locale: u.locale ?? 'en',

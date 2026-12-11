@@ -4,9 +4,10 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Prisma } from '@prisma/client';
 import { isEmail, isTimeZone } from 'class-validator';
+import { isDbId } from '../prisma/id.util';
+import { PrismaService } from '../prisma/prisma.service';
 import {
   CONTACT_GENDERS,
   CONTACT_GENDER_LABELS,
@@ -21,14 +22,6 @@ import {
   type ContactImportResult,
   type PagedResult,
 } from '@pulsefeedback/shared';
-import { escapeRegex } from '../common/escape-regex.util';
-import {
-  Contact,
-  ContactDocument,
-  ContactGroup,
-  ContactGroupDocument,
-} from '../schemas/contact.schema';
-import { User, UserDocument } from '../schemas/user.schema';
 import {
   CONTACTS_DEFAULT_LIMIT,
   CONTACTS_MAX_LIMIT,
@@ -85,14 +78,7 @@ const CSV_HEADER_ALIASES: Record<string, string> = {
 
 @Injectable()
 export class ContactsService {
-  constructor(
-    @InjectModel(Contact.name)
-    private readonly contacts: Model<ContactDocument>,
-    @InjectModel(ContactGroup.name)
-    private readonly groups: Model<ContactGroupDocument>,
-    @InjectModel(User.name)
-    private readonly users: Model<UserDocument>,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async listContacts(
     orgId: string,
@@ -106,16 +92,15 @@ export class ContactsService {
       CONTACTS_MAX_LIMIT,
     );
 
-    const filter = this.contactsFilter(orgId, query);
+    const where = this.contactsWhere(orgId, query);
     const [docs, total] = await Promise.all([
-      this.contacts
-        .find(filter)
-        // _id breaks ties between equal names so pages never overlap or skip rows.
-        .sort({ name: 1, _id: 1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      this.contacts.countDocuments(filter),
+      this.prisma.contact.findMany({
+        where,
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      this.prisma.contact.count({ where }),
     ]);
 
     return {
@@ -134,23 +119,23 @@ export class ContactsService {
    * The list and export filter. orgId is set first and nothing below can replace it, so
    * results are always scoped to the caller's organisation.
    */
-  private contactsFilter(
+  private contactsWhere(
     orgId: string,
     query: { search?: string; groupId?: string },
-  ): Record<string, unknown> {
-    const filter: Record<string, unknown> = {
-      orgId: new Types.ObjectId(orgId),
-    };
+  ): Prisma.ContactWhereInput {
+    const where: Prisma.ContactWhereInput = { orgId };
     if (query.groupId) {
       this.assertValidId(query.groupId, 'group');
-      filter.groupIds = new Types.ObjectId(query.groupId);
+      where.groupIds = { has: query.groupId };
     }
     const search = query.search?.trim();
     if (search) {
-      const pattern = { $regex: escapeRegex(search), $options: 'i' };
-      filter.$or = [{ name: pattern }, { email: pattern }];
+      where.OR = [
+        { name: { contains: search, mode: 'insensitive' } },
+        { email: { contains: search, mode: 'insensitive' } },
+      ];
     }
-    return filter;
+    return where;
   }
 
   /**
@@ -180,13 +165,11 @@ export class ContactsService {
 
   /** Look up specific contacts by id, scoped to org — used by Sessions to resolve participants. */
   async findByIds(orgId: string, ids: string[]): Promise<ContactDto[]> {
-    const objectIds = ids
-      .filter((id) => Types.ObjectId.isValid(id))
-      .map((id) => new Types.ObjectId(id));
-    if (!objectIds.length) return [];
-    const docs = await this.contacts
-      .find({ orgId: new Types.ObjectId(orgId), _id: { $in: objectIds } })
-      .lean();
+    const validIds = ids.filter((id) => isDbId(id));
+    if (!validIds.length) return [];
+    const docs = await this.prisma.contact.findMany({
+      where: { orgId, id: { in: validIds } },
+    });
     return this.withLinkedUsers(
       orgId,
       docs.map((d) => this.toContact(d)),
@@ -206,19 +189,18 @@ export class ContactsService {
     if (!contacts.length) return contacts;
     const linkedIds = contacts
       .map((c) => c.userId)
-      .filter((id): id is string => !!id && Types.ObjectId.isValid(id))
-      .map((id) => new Types.ObjectId(id));
+      .filter((id): id is string => !!id && isDbId(id));
     const emails = [...new Set(contacts.map((c) => c.email.toLowerCase()))];
-    const users = await this.users
-      .find({
-        orgId: new Types.ObjectId(orgId),
-        $or: [{ _id: { $in: linkedIds } }, { email: { $in: emails } }],
-      })
-      .select('_id email')
-      .lean();
-    const userIds = new Set(users.map((u) => String(u._id)));
+    const users = await this.prisma.user.findMany({
+      where: {
+        orgId,
+        OR: [{ id: { in: linkedIds } }, { email: { in: emails } }],
+      },
+      select: { id: true, email: true },
+    });
+    const userIds = new Set(users.map((u) => u.id));
     const userIdByEmail = new Map(
-      users.map((u) => [String(u.email).toLowerCase(), String(u._id)]),
+      users.map((u) => [u.email.toLowerCase(), u.id]),
     );
     return contacts.map((c) => ({
       ...c,
@@ -230,10 +212,10 @@ export class ContactsService {
   }
 
   async listGroups(orgId: string) {
-    const docs = await this.groups
-      .find({ orgId: new Types.ObjectId(orgId) })
-      .sort({ name: 1 })
-      .lean();
+    const docs = await this.prisma.contactGroup.findMany({
+      where: { orgId },
+      orderBy: { name: 'asc' },
+    });
     return { items: docs.map((d) => this.toGroup(d)) };
   }
 
@@ -247,7 +229,6 @@ export class ContactsService {
    * session wizard can select everyone the file names.
    */
   async importCsv(orgId: string, csv: string): Promise<ContactImportResult> {
-    const orgObjectId = new Types.ObjectId(orgId);
     // Keep the 1-based line number of every non-blank line for error messages.
     const lines = csv
       .split(/\r?\n/)
@@ -337,7 +318,7 @@ export class ContactsService {
         line,
         email,
         doc: {
-          orgId: orgObjectId,
+          orgId,
           name,
           email,
           department: cell('department') || null,
@@ -350,12 +331,12 @@ export class ContactsService {
 
     // Emails are stored lowercased, so this is a case-insensitive match, scoped to the org.
     const existing = valid.length
-      ? await this.contacts
-          .find({
-            orgId: orgObjectId,
-            email: { $in: valid.map((v) => v.email) },
-          })
-          .lean()
+      ? await this.prisma.contact.findMany({
+          where: {
+            orgId,
+            email: { in: valid.map((v) => v.email) },
+          },
+        })
       : [];
     const existingByEmail = new Map(existing.map((d) => [String(d.email), d]));
 
@@ -367,10 +348,24 @@ export class ContactsService {
         continue;
       }
       try {
-        const created = await this.contacts.create(doc);
-        const contact = this.toContact(
-          created.toObject() as unknown as Record<string, unknown>,
-        );
+        const created = await this.prisma.contact.create({
+          data: {
+            orgId,
+            name: String(doc.name),
+            email: String(doc.email),
+            department: (doc.department as string | null) ?? null,
+            contactType: 'employee',
+            groupIds: [],
+            designation: (doc.designation as string | undefined) ?? null,
+            timezone: (doc.timezone as string | undefined) ?? null,
+            city: (doc.city as string | undefined) ?? null,
+            country: (doc.country as string | undefined) ?? null,
+            gender: (doc.gender as string | undefined) ?? null,
+            dateOfBirth: (doc.dateOfBirth as string | undefined) ?? null,
+            preferredLanguage: (doc.preferredLanguage as string | undefined) ?? null,
+          },
+        });
+        const contact = this.toContact(created);
         result.imported++;
         if (
           !contact.designation ||
@@ -401,10 +396,10 @@ export class ContactsService {
     orgId: string,
     query: ExportContactsQueryDto = {},
   ): Promise<string> {
-    const docs = await this.contacts
-      .find(this.contactsFilter(orgId, query))
-      .sort({ name: 1, _id: 1 })
-      .lean();
+    const docs = await this.prisma.contact.findMany({
+      where: this.contactsWhere(orgId, query),
+      orderBy: [{ name: 'asc' }, { id: 'asc' }],
+    });
     const lines = [CSV_COLUMNS.map((c) => CSV_HEADINGS[c]).join(',')];
     for (const d of docs) {
       const gender = this.parseGender(String(d.gender ?? ''));
@@ -428,29 +423,30 @@ export class ContactsService {
   }
 
   async createContact(orgId: string, dto: CreateContactDto): Promise<ContactDto> {
-    const orgObjectId = new Types.ObjectId(orgId);
     const email = this.normalizeEmail(dto.email);
 
-    const clash = await this.contacts.findOne({ orgId: orgObjectId, email }).lean();
+    const clash = await this.prisma.contact.findFirst({ where: { orgId, email } });
     if (clash) throw new ConflictException('A contact with this email already exists');
 
     try {
-      const doc = await this.contacts.create({
-        orgId: orgObjectId,
-        name: dto.name.trim(),
-        email,
-        department: dto.department?.trim() || null,
-        designation: dto.designation.trim(),
-        timezone: dto.timezone.trim(),
-        city: dto.city.trim(),
-        country: dto.country.trim(),
-        gender: dto.gender,
-        dateOfBirth: dto.dateOfBirth ?? null,
-        preferredLanguage: dto.preferredLanguage ?? null,
-        groupIds: [],
-        contactType: dto.contactType ?? 'employee',
+      const doc = await this.prisma.contact.create({
+        data: {
+          orgId,
+          name: dto.name.trim(),
+          email,
+          department: dto.department?.trim() || null,
+          designation: dto.designation.trim(),
+          timezone: dto.timezone.trim(),
+          city: dto.city.trim(),
+          country: dto.country.trim(),
+          gender: dto.gender,
+          dateOfBirth: dto.dateOfBirth ?? null,
+          preferredLanguage: dto.preferredLanguage ?? null,
+          groupIds: [],
+          contactType: dto.contactType ?? 'employee',
+        },
       });
-      return this.toContact(doc.toObject() as unknown as Record<string, unknown>);
+      return this.toContact(doc);
     } catch (err) {
       if (this.isDuplicateKeyError(err)) {
         throw new ConflictException('A contact with this email already exists');
@@ -461,9 +457,7 @@ export class ContactsService {
 
   async getContact(orgId: string, id: string): Promise<ContactDto> {
     this.assertValidId(id, 'contact');
-    const doc = await this.contacts
-      .findOne({ _id: new Types.ObjectId(id), orgId: new Types.ObjectId(orgId) })
-      .lean();
+    const doc = await this.prisma.contact.findFirst({ where: { id, orgId } });
     if (!doc) throw new NotFoundException('Contact not found');
     return this.toContact(doc);
   }
@@ -474,46 +468,43 @@ export class ContactsService {
     dto: UpdateContactDto,
   ): Promise<ContactDto> {
     this.assertValidId(id, 'contact');
-    const orgObjectId = new Types.ObjectId(orgId);
-    const contactObjectId = new Types.ObjectId(id);
 
-    const update: Record<string, unknown> = {};
-    if (dto.name !== undefined) update.name = dto.name.trim();
-    if (dto.email !== undefined) update.email = this.normalizeEmail(dto.email);
-    if (dto.department !== undefined) update.department = dto.department?.trim() || null;
-    if (dto.designation !== undefined) update.designation = dto.designation.trim();
-    if (dto.timezone !== undefined) update.timezone = dto.timezone.trim();
-    if (dto.city !== undefined) update.city = dto.city.trim();
-    if (dto.country !== undefined) update.country = dto.country.trim();
-    if (dto.gender !== undefined) update.gender = dto.gender;
-    if (dto.dateOfBirth !== undefined) update.dateOfBirth = dto.dateOfBirth;
-    if (dto.preferredLanguage !== undefined) update.preferredLanguage = dto.preferredLanguage;
-    if (dto.contactType !== undefined) update.contactType = dto.contactType;
+    const data: Prisma.ContactUpdateInput = {};
+    if (dto.name !== undefined) data.name = dto.name.trim();
+    if (dto.email !== undefined) data.email = this.normalizeEmail(dto.email);
+    if (dto.department !== undefined) data.department = dto.department?.trim() || null;
+    if (dto.designation !== undefined) data.designation = dto.designation.trim();
+    if (dto.timezone !== undefined) data.timezone = dto.timezone.trim();
+    if (dto.city !== undefined) data.city = dto.city.trim();
+    if (dto.country !== undefined) data.country = dto.country.trim();
+    if (dto.gender !== undefined) data.gender = dto.gender;
+    if (dto.dateOfBirth !== undefined) data.dateOfBirth = dto.dateOfBirth;
+    if (dto.preferredLanguage !== undefined) data.preferredLanguage = dto.preferredLanguage;
+    if (dto.contactType !== undefined) data.contactType = dto.contactType;
 
-    if (Object.keys(update).length === 0) return this.getContact(orgId, id);
+    if (Object.keys(data).length === 0) return this.getContact(orgId, id);
 
-    if (typeof update.email === 'string') {
-      const clash = await this.contacts
-        .findOne({
-          orgId: orgObjectId,
-          email: update.email,
-          _id: { $ne: contactObjectId },
-        })
-        .lean();
+    if (typeof data.email === 'string') {
+      const clash = await this.prisma.contact.findFirst({
+        where: { orgId, email: data.email, NOT: { id } },
+      });
       if (clash) throw new ConflictException('A contact with this email already exists');
     }
 
     try {
-      const doc = await this.contacts
-        .findOneAndUpdate(
-          { _id: contactObjectId, orgId: orgObjectId },
-          { $set: update },
-          { new: true },
-        )
-        .lean();
-      if (!doc) throw new NotFoundException('Contact not found');
+      const doc = await this.prisma.contact.update({
+        where: { id },
+        data,
+      });
+      if (doc.orgId !== orgId) throw new NotFoundException('Contact not found');
       return this.toContact(doc);
     } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2025'
+      ) {
+        throw new NotFoundException('Contact not found');
+      }
       if (this.isDuplicateKeyError(err)) {
         throw new ConflictException('A contact with this email already exists');
       }
@@ -523,39 +514,31 @@ export class ContactsService {
 
   async deleteContact(orgId: string, id: string): Promise<{ id: string; deleted: true }> {
     this.assertValidId(id, 'contact');
-    const orgObjectId = new Types.ObjectId(orgId);
 
-    const doc = await this.contacts
-      .findOneAndDelete({ _id: new Types.ObjectId(id), orgId: orgObjectId })
-      .lean();
-    if (!doc) throw new NotFoundException('Contact not found');
+    const existing = await this.prisma.contact.findFirst({ where: { id, orgId } });
+    if (!existing) throw new NotFoundException('Contact not found');
 
-    // Membership lives on the contact, so the row is already gone — only the
-    // cached memberCount on each of its groups still needs correcting.
-    const groupIds = Array.isArray(doc.groupIds) ? doc.groupIds : [];
-    for (const groupId of groupIds) {
-      await this.recalcMemberCount(orgObjectId, new Types.ObjectId(String(groupId)));
+    await this.prisma.contact.delete({ where: { id } });
+    const groupIds = existing.groupIds;
+    for (const gid of groupIds) {
+      await this.recalcMemberCount(orgId, gid);
     }
 
     return { id, deleted: true };
   }
 
   async createGroup(orgId: string, dto: CreateGroupDto): Promise<GroupDto> {
-    const orgObjectId = new Types.ObjectId(orgId);
     const name = dto.name.trim();
 
-    const clash = await this.groups
-      .findOne({ orgId: orgObjectId, name: this.sameNameIgnoringCase(name) })
-      .lean();
-    if (clash) throw new ConflictException('A group with this name already exists');
+    if (await this.groupNameClash(orgId, name)) {
+      throw new ConflictException('A group with this name already exists');
+    }
 
     try {
-      const doc = await this.groups.create({
-        orgId: orgObjectId,
-        name,
-        memberCount: 0,
+      const doc = await this.prisma.contactGroup.create({
+        data: { orgId, name, memberCount: 0 },
       });
-      return this.toGroup(doc.toObject() as unknown as Record<string, unknown>);
+      return this.toGroup(doc);
     } catch (err) {
       if (this.isDuplicateKeyError(err)) {
         throw new ConflictException('A group with this name already exists');
@@ -566,30 +549,26 @@ export class ContactsService {
 
   async updateGroup(orgId: string, id: string, dto: UpdateGroupDto): Promise<GroupDto> {
     this.assertValidId(id, 'group');
-    const orgObjectId = new Types.ObjectId(orgId);
-    const groupObjectId = new Types.ObjectId(id);
     const name = dto.name.trim();
 
-    const clash = await this.groups
-      .findOne({
-        orgId: orgObjectId,
-        name: this.sameNameIgnoringCase(name),
-        _id: { $ne: groupObjectId },
-      })
-      .lean();
-    if (clash) throw new ConflictException('A group with this name already exists');
+    if (await this.groupNameClash(orgId, name, id)) {
+      throw new ConflictException('A group with this name already exists');
+    }
 
     try {
-      const doc = await this.groups
-        .findOneAndUpdate(
-          { _id: groupObjectId, orgId: orgObjectId },
-          { $set: { name } },
-          { new: true },
-        )
-        .lean();
-      if (!doc) throw new NotFoundException('Group not found');
+      const doc = await this.prisma.contactGroup.update({
+        where: { id },
+        data: { name },
+      });
+      if (doc.orgId !== orgId) throw new NotFoundException('Group not found');
       return this.toGroup(doc);
     } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2025'
+      ) {
+        throw new NotFoundException('Group not found');
+      }
       if (this.isDuplicateKeyError(err)) {
         throw new ConflictException('A group with this name already exists');
       }
@@ -599,17 +578,21 @@ export class ContactsService {
 
   async deleteGroup(orgId: string, id: string): Promise<{ id: string; deleted: true }> {
     this.assertValidId(id, 'group');
-    const orgObjectId = new Types.ObjectId(orgId);
-    const groupObjectId = new Types.ObjectId(id);
 
-    const doc = await this.groups
-      .findOneAndDelete({ _id: groupObjectId, orgId: orgObjectId })
-      .lean();
-    if (!doc) throw new NotFoundException('Group not found');
+    const deleted = await this.prisma.contactGroup.deleteMany({ where: { id, orgId } });
+    if (deleted.count === 0) throw new NotFoundException('Group not found');
 
-    await this.contacts.updateMany(
-      { orgId: orgObjectId, groupIds: groupObjectId },
-      { $pull: { groupIds: groupObjectId } },
+    const members = await this.prisma.contact.findMany({
+      where: { orgId, groupIds: { has: id } },
+      select: { id: true, groupIds: true },
+    });
+    await Promise.all(
+      members.map((c) =>
+        this.prisma.contact.update({
+          where: { id: c.id },
+          data: { groupIds: c.groupIds.filter((g) => g !== id) },
+        }),
+      ),
     );
 
     return { id, deleted: true };
@@ -621,35 +604,37 @@ export class ContactsService {
     contactIds: string[],
   ): Promise<GroupDto> {
     this.assertValidId(groupId, 'group');
-    const orgObjectId = new Types.ObjectId(orgId);
-    const groupObjectId = new Types.ObjectId(groupId);
 
-    const group = await this.groups
-      .findOne({ _id: groupObjectId, orgId: orgObjectId })
-      .lean();
+    const group = await this.prisma.contactGroup.findFirst({
+      where: { id: groupId, orgId },
+    });
     if (!group) throw new NotFoundException('Group not found');
 
-    // De-duplicated so a repeated id is not miscounted as a missing contact below.
-    const ids = [...new Set(contactIds)].map((cid) => {
-      this.assertValidId(cid, 'contact');
-      return new Types.ObjectId(cid);
-    });
+    const ids = [...new Set(contactIds)];
+    ids.forEach((cid) => this.assertValidId(cid, 'contact'));
 
-    const found = await this.contacts.countDocuments({
-      _id: { $in: ids },
-      orgId: orgObjectId,
+    const found = await this.prisma.contact.count({
+      where: { orgId, id: { in: ids } },
     });
     if (found !== ids.length) {
       throw new NotFoundException('One or more contacts were not found in this organization');
     }
 
-    // $addToSet only adds the group when it is not already present.
-    await this.contacts.updateMany(
-      { _id: { $in: ids }, orgId: orgObjectId },
-      { $addToSet: { groupIds: groupObjectId } },
+    const contacts = await this.prisma.contact.findMany({
+      where: { orgId, id: { in: ids } },
+      select: { id: true, groupIds: true },
+    });
+    await Promise.all(
+      contacts.map((c) => {
+        if (c.groupIds.includes(groupId)) return Promise.resolve();
+        return this.prisma.contact.update({
+          where: { id: c.id },
+          data: { groupIds: [...c.groupIds, groupId] },
+        });
+      }),
     );
 
-    const memberCount = await this.recalcMemberCount(orgObjectId, groupObjectId);
+    const memberCount = await this.recalcMemberCount(orgId, groupId);
     return this.toGroup({ ...group, memberCount });
   }
 
@@ -660,31 +645,39 @@ export class ContactsService {
   ): Promise<GroupDto> {
     this.assertValidId(groupId, 'group');
     this.assertValidId(contactId, 'contact');
-    const orgObjectId = new Types.ObjectId(orgId);
-    const groupObjectId = new Types.ObjectId(groupId);
 
-    const group = await this.groups
-      .findOne({ _id: groupObjectId, orgId: orgObjectId })
-      .lean();
+    const group = await this.prisma.contactGroup.findFirst({
+      where: { id: groupId, orgId },
+    });
     if (!group) throw new NotFoundException('Group not found');
 
-    const contact = await this.contacts
-      .findOne({ _id: new Types.ObjectId(contactId), orgId: orgObjectId })
-      .lean();
+    const contact = await this.prisma.contact.findFirst({
+      where: { id: contactId, orgId },
+    });
     if (!contact) throw new NotFoundException('Contact not found');
 
-    await this.contacts.updateOne(
-      { _id: new Types.ObjectId(contactId), orgId: orgObjectId },
-      { $pull: { groupIds: groupObjectId } },
-    );
+    await this.prisma.contact.update({
+      where: { id: contactId },
+      data: { groupIds: contact.groupIds.filter((g) => g !== groupId) },
+    });
 
-    const memberCount = await this.recalcMemberCount(orgObjectId, groupObjectId);
+    const memberCount = await this.recalcMemberCount(orgId, groupId);
     return this.toGroup({ ...group, memberCount });
   }
 
-  /** Matches an existing group name exactly but ignoring case ("Sales" = "sales"). */
-  private sameNameIgnoringCase(name: string) {
-    return { $regex: `^${escapeRegex(name)}$`, $options: 'i' };
+  private async groupNameClash(
+    orgId: string,
+    name: string,
+    excludeId?: string,
+  ): Promise<boolean> {
+    const clash = await this.prisma.contactGroup.findFirst({
+      where: {
+        orgId,
+        name: { equals: name, mode: 'insensitive' },
+        ...(excludeId ? { NOT: { id: excludeId } } : {}),
+      },
+    });
+    return !!clash;
   }
 
   private normalizeEmail(email: string): string {
@@ -770,69 +763,82 @@ export class ContactsService {
   }
 
   private assertValidId(id: string, label: string): void {
-    if (!Types.ObjectId.isValid(id)) {
+    if (!isDbId(id)) {
       throw new BadRequestException(`Invalid ${label} id`);
     }
   }
 
   private isDuplicateKeyError(err: unknown): boolean {
     return (
-      typeof err === 'object' && err !== null && (err as { code?: number }).code === 11000
+      err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002'
     );
   }
 
   /** Counts the real members and stores the result, so the cache cannot drift. */
-  private async recalcMemberCount(
-    orgObjectId: Types.ObjectId,
-    groupObjectId: Types.ObjectId,
-  ): Promise<number> {
-    const memberCount = await this.contacts.countDocuments({
-      orgId: orgObjectId,
-      groupIds: groupObjectId,
+  private async recalcMemberCount(orgId: string, groupId: string): Promise<number> {
+    const memberCount = await this.prisma.contact.count({
+      where: { orgId, groupIds: { has: groupId } },
     });
-    await this.groups.updateOne(
-      { _id: groupObjectId, orgId: orgObjectId },
-      { $set: { memberCount } },
-    );
+    await this.prisma.contactGroup.update({
+      where: { id: groupId },
+      data: { memberCount },
+    });
     return memberCount;
   }
 
-  private toContact(d: Record<string, unknown>): ContactDto {
+  private toContact(
+    d: {
+      id: string;
+      orgId: string;
+      name: string;
+      email: string;
+      department: string | null;
+      designation: string | null;
+      timezone: string | null;
+      city: string | null;
+      country: string | null;
+      gender: string | null;
+      dateOfBirth: string | null;
+      preferredLanguage: string | null;
+      groupIds: string[];
+      contactType: string;
+      userId: string | null;
+      createdAt: Date;
+    },
+  ): ContactDto {
     return {
-      id: String(d._id),
-      orgId: String(d.orgId),
-      name: String(d.name),
-      email: String(d.email),
-      department: (d.department as string | null) ?? null,
+      id: d.id,
+      orgId: d.orgId,
+      name: d.name,
+      email: d.email,
+      department: d.department,
       designation: this.textOrNull(d.designation),
       timezone: this.textOrNull(d.timezone),
       city: this.textOrNull(d.city),
       country: this.textOrNull(d.country),
-      gender: this.parseGender(typeof d.gender === 'string' ? d.gender : ''),
+      gender: this.parseGender(d.gender ?? ''),
       dateOfBirth: this.dateOfBirthOrNull(d.dateOfBirth),
-      preferredLanguage: this.parseLanguage(
-        typeof d.preferredLanguage === 'string' ? d.preferredLanguage : '',
-      ),
-      groupIds: Array.isArray(d.groupIds) ? d.groupIds.map(String) : [],
+      preferredLanguage: this.parseLanguage(d.preferredLanguage ?? ''),
+      groupIds: d.groupIds,
       contactType: (d.contactType as ContactDto['contactType']) ?? 'employee',
-      userId: d.userId ? String(d.userId) : null,
-      createdAt:
-        d.createdAt instanceof Date
-          ? d.createdAt.toISOString()
-          : new Date().toISOString(),
+      userId: d.userId,
+      createdAt: d.createdAt.toISOString(),
     };
   }
 
-  private toGroup(d: Record<string, unknown>): GroupDto {
+  private toGroup(d: {
+    id: string;
+    orgId: string;
+    name: string;
+    memberCount: number;
+    createdAt: Date;
+  }): GroupDto {
     return {
-      id: String(d._id),
-      orgId: String(d.orgId),
-      name: String(d.name),
-      memberCount: Number(d.memberCount ?? 0),
-      createdAt:
-        d.createdAt instanceof Date
-          ? d.createdAt.toISOString()
-          : new Date().toISOString(),
+      id: d.id,
+      orgId: d.orgId,
+      name: d.name,
+      memberCount: d.memberCount,
+      createdAt: d.createdAt.toISOString(),
     };
   }
 }
